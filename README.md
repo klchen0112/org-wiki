@@ -139,7 +139,7 @@ wiki heading.
 
 ## Implementation
 
-The package is split into seven modules.
+The package is split into eight modules.
 
 | File | Role |
 | --- | --- |
@@ -150,6 +150,7 @@ The package is split into seven modules.
 | `org-wiki-commands.el` | Interactive Emacs commands with optional consult previews and embark actions. |
 | `org-wiki-gptel.el` | Direct gptel tools, the `org-wiki` preset, `org-wiki-ask`, and `org-wiki-chat`. |
 | `org-wiki-qmd.el` | Optional qmd CLI adapter, node caches, index maintenance, and recovery. |
+| `org-wiki-digest.el` | Scheduled overview of saved notes, with source links and supporting excerpts. |
 
 ### Search
 
@@ -391,6 +392,49 @@ To use the gptel integration:
 Create `~/org/wiki/`, add Org nodes with `:ID:` and `:WIKI_KIND:`, and
 ensure org-roam has indexed them. The read tools will then operate over
 the wiki subset of the corpus.
+
+### Maintain a wiki overview
+
+With a local Org-roam database and an authenticated ACP agent, run
+`M-x org-wiki-digest-refresh` for one refresh. Open
+`wiki-digest.org` under `org-wiki-root` to read the topic overview and
+its supporting excerpts. Each conclusion links to the saved notes it cites.
+Enabling refresh sends selected saved text, including related ordinary
+Org-roam notes, to the selected agent. The package installs the Emacs
+dependency `agent-shell`; install and authenticate the corresponding
+agent executable separately. The overview uses a dedicated background
+session in a temporary directory. Each refresh releases this session.
+
+Refresh links a verified mention in the original wiki note to its entity.
+For example, `Use ACP` becomes `Use [[id:ENTITY-ID][ACP]]`. Open the
+link to visit the entity, then use Org-roam backlinks to see which notes
+mention it. New entities have stable IDs under **实体** in the overview.
+Existing Entity pages can serve as targets. Refresh edits saved prose
+inside `org-wiki-root` and skips modified buffers, existing links and
+code. Ordinary notes outside the wiki root can still supply evidence.
+The next refresh migrates an older overview to this link direction.
+
+To refresh on startup, after local saves, and every 24 hours while Emacs runs:
+
+```elisp
+(require 'org-wiki-digest)
+(setq org-wiki-digest-agent-config-function #'agent-shell-pi-make-agent-config
+      org-wiki-digest-interval (* 24 3600)
+      org-wiki-digest-related-limit 5)
+(org-wiki-digest-mode 1)
+```
+
+For Codex, set the config function to `agent-shell-openai-make-codex-config`.
+Leaving it nil uses the agent selected for automatic startup by
+`agent-shell-preferred-agent-config`. A turn that requests permission,
+ends early, or exceeds `org-wiki-digest-agent-timeout` (180 seconds by
+default) leaves the last published overview available.
+
+The next scan also detects external edits and deletions. Unchanged sources
+reuse cached conclusions. Keep handwritten notes outside the marked region.
+If a refresh fails, inspect `org-wiki-digest-last-error` or `*Messages*`.
+The adjacent `.wiki-digest-cache` stores derived evidence and can be
+rebuilt from the saved notes. [Design and examples](docs/wiki-digest-design.md)
 
 ## What This Proves
 

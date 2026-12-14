@@ -24,7 +24,51 @@
 
           # The ELPA archive used by this nixpkgs revision has been retired.
           emacsPackages = (pkgs.emacsPackagesFor pkgs.emacs-nox).overrideScope (
-            _final: prev: {
+            final: prev:
+            let
+              agentPackage =
+                {
+                  pname,
+                  version,
+                  rev,
+                  hash,
+                  repo ? pname,
+                  packageRequires ? [ ],
+                }:
+                prev.melpaBuild {
+                  inherit pname version packageRequires;
+                  commit = rev;
+                  src = pkgs.fetchFromGitHub {
+                    owner = "xenodium";
+                    inherit repo rev hash;
+                  };
+                };
+            in
+            {
+              # The locked archive predates streaming agent-message-chunk events.
+              agent-shell = agentPackage {
+                pname = "agent-shell";
+                version = "0.99.14";
+                rev = "065448f84feb6a769ff9e6dcbf63a64e1c906578";
+                hash = "sha256-BcjTVkOzPENTW6U1fx83S/J4XSmRA4Y+aLKI/RsCoqw=";
+                packageRequires = [
+                  final.acp
+                  final.shell-maker
+                ];
+              };
+              acp = agentPackage {
+                pname = "acp";
+                repo = "acp.el";
+                version = "0.20.3";
+                rev = "041470ecff003630e03f061584d41071c36f0124";
+                hash = "sha256-M+Y3tkHHVoT993uZcgaKogLBZOwmjIzSauylVedxfKA=";
+              };
+              shell-maker = agentPackage {
+                pname = "shell-maker";
+                version = "0.98.5";
+                rev = "6745635b4f5e62c3fe07a0f09b8dd4d92b79839d";
+                hash = "sha256-pro1UiOt8hX7ykXIRRoss8v+frEhsiEV/We/6xl37UU=";
+              };
               org = prev.org.overrideAttrs (_old: {
                 version = "9.8.10";
                 src = pkgs.fetchurl {
@@ -59,6 +103,7 @@
               org
               org-roam
               org-ql
+              agent-shell
             ]
             ++ [ mcp-server-lib ];
 
@@ -88,6 +133,7 @@
               ./org-wiki-gptel.el
               ./org-wiki-qmd.el
               ./org-wiki-memory.el
+              ./org-wiki-digest.el
             ];
           };
 
@@ -101,12 +147,15 @@
               ./org-wiki-gptel.el
               ./org-wiki-qmd.el
               ./org-wiki-memory.el
+              ./org-wiki-digest.el
               ./org-wiki-test.el
               ./org-wiki-commands-test.el
               ./org-wiki-gptel-test.el
               ./org-wiki-qmd-test.el
               ./org-wiki-memory-test.el
+              ./org-wiki-digest-test.el
               ./tests/memory_stdio.py
+              ./tests/digest_acp.py
               ./Makefile
               ./flake.nix
               ./scripts
@@ -171,7 +220,7 @@
           checks = {
             build = org-wiki;
             compile = mkMakeCheck "compile" "build" [ ];
-            tests = mkMakeCheck "tests" "test" [ ];
+            tests = mkMakeCheck "tests" "test" [ pkgs.python3 ];
             memory-stdio = mkMakeCheck "memory-stdio" "test-memory-stdio" [
               pkgs.gitMinimal
               pkgs.python3
@@ -181,7 +230,7 @@
               pkgs.nixfmt
               pkgs.shfmt
             ];
-            coverage = mkMakeCheck "coverage" "coverage-check" [ ];
+            coverage = mkMakeCheck "coverage" "coverage-check" [ pkgs.python3 ];
             fuzz = mkMakeCheck "fuzz" "fuzz" [ ];
             # Benchmarks run to completion in the sandbox to prove the
             # harness works; the 5% regression gate runs in lefthook on

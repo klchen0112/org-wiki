@@ -5,7 +5,7 @@
 ;; Author: John Wiegley <johnw@gnu.org>
 ;; Created: 14 May 2026
 ;; Version: 0.2.0
-;; Package-Requires: ((emacs "29.1") (org "9.6") (org-roam "2.2") (org-ql "0.7") (mcp-server-lib "0.5"))
+;; Package-Requires: ((emacs "29.1") (org "9.6") (org-roam "2.2") (org-ql "0.7") (mcp-server-lib "0.5") (agent-shell "0.99.14"))
 ;; Keywords: outlines hypermedia
 ;; URL: https://github.com/jwiegley/dot-emacs
 
@@ -186,6 +186,21 @@ for callers."
   "Return a list of absolute paths of all .org files under `org-wiki-root'."
   (when (file-directory-p org-wiki-root)
     (directory-files-recursively org-wiki-root "\\.org\\'")))
+
+(defun org-wiki--strict-org-files (directory)
+  "Recursively enumerate Org files in DIRECTORY, failing on unreadable dirs.
+Do not follow directory symlinks, matching the read-side discovery scope."
+  (unless (and (file-readable-p directory) (file-accessible-directory-p directory))
+    (error "Wiki discovery: unreadable directory %s" directory))
+  (let (files)
+    (dolist (file (directory-files directory t directory-files-no-dot-files-regexp))
+      (cond ((file-directory-p file)
+             (unless (file-symlink-p file)
+               (setq files (nconc files (org-wiki--strict-org-files file)))))
+            ((and (string-suffix-p ".org" file)
+                  (not (string-prefix-p ".#" (file-name-nondirectory file))))
+             (push file files))))
+    files))
 
 (defun org-wiki--roam-db-ready-p ()
   "Return non-nil when Org-roam can query an existing database."
@@ -390,9 +405,10 @@ Return an empty string when no such child exists."
               nil t)
             "")))))
 
-(defun org-wiki--owned-region-text (begin end)
+(defun org-wiki--owned-region-text (begin end &optional separate-ids)
   "Return text from BEGIN to END, excluding any wiki subtrees in it.
-The region must begin at a line boundary in an Org buffer."
+The region must begin at a line boundary in an Org buffer.
+When SEPARATE-IDS is non-nil, exclude nested Org ID nodes as well."
   (save-excursion
     (save-restriction
       (narrow-to-region begin end)
@@ -401,20 +417,22 @@ The region must begin at a line boundary in an Org buffer."
           (lambda (heading)
             (let ((start (org-element-property :begin heading)))
               (when (and (>= start cursor)
-                         (org-entry-get start "WIKI_KIND"))
+                         (or (org-entry-get start "WIKI_KIND")
+                             (and separate-ids (org-entry-get start "ID"))))
                 (push (buffer-substring-no-properties cursor start) pieces)
                 (setq cursor (org-element-property :end heading))))))
         (push (buffer-substring-no-properties cursor end) pieces)
         (apply #'concat (nreverse pieces))))))
 
-(defun org-wiki--owned-body ()
-  "Return this node's body text excluding nested wiki nodes."
+(defun org-wiki--owned-body (&optional separate-ids)
+  "Return this node's body, excluding nested wiki nodes.
+With SEPARATE-IDS, also exclude other nested ID-bearing notes."
   (save-excursion
     (if (org-at-heading-p)
         (org-wiki--owned-region-text
          (save-excursion (forward-line) (point))
-         (progn (org-end-of-subtree t t) (point)))
-      (org-wiki--owned-region-text (point-min) (point-max)))))
+         (progn (org-end-of-subtree t t) (point)) separate-ids)
+      (org-wiki--owned-region-text (point-min) (point-max) separate-ids))))
 
 ;;;; --- Discovery tools --------------------------------------------
 

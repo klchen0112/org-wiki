@@ -7,8 +7,8 @@
 EMACS ?= emacs
 BATCH := $(EMACS) -Q --batch -L .
 
-PKG_FILES   := org-wiki.el org-wiki-health.el org-wiki-mcp.el org-wiki-commands.el org-wiki-gptel.el org-wiki-qmd.el org-wiki-memory.el
-TEST_FILES  := org-wiki-test.el org-wiki-commands-test.el org-wiki-gptel-test.el org-wiki-qmd-test.el org-wiki-memory-test.el
+PKG_FILES   := org-wiki.el org-wiki-health.el org-wiki-mcp.el org-wiki-commands.el org-wiki-gptel.el org-wiki-qmd.el org-wiki-memory.el org-wiki-digest.el
+TEST_FILES  := org-wiki-test.el org-wiki-commands-test.el org-wiki-gptel-test.el org-wiki-qmd-test.el org-wiki-memory-test.el org-wiki-digest-test.el
 SCRIPT_EL   := $(wildcard scripts/*.el)
 SH_FILES    := $(wildcard scripts/*.sh)
 NIX_FILES   := $(wildcard *.nix)
@@ -88,6 +88,7 @@ coverage:
 	cp $(PKG_FILES) $(TEST_FILES) "$$tmpdir/"; \
 	mkdir -p "$$tmpdir/scripts" "$$tmpdir/coverage"; \
 	cp scripts/coverage.el "$$tmpdir/scripts/"; \
+	mkdir -p "$$tmpdir/tests"; cp tests/digest_acp.py "$$tmpdir/tests/"; \
 	(cd "$$tmpdir" && UNDERCOVER_FORCE=true $(EMACS) -Q --batch -L . \
 	  -l scripts/coverage.el $(addprefix -l ,$(TEST_FILES)) \
 	  -f ert-run-tests-batch-and-exit); \

@@ -377,24 +377,11 @@ Return stdout; signal on failure and propagate user quits."
       (kill-buffer stdout)
       (kill-buffer stderr))))
 
-(defun org-wiki-qmd--root-files (directory)
-  "Recursively enumerate Org files in DIRECTORY, failing on unreadable dirs.
-Do not follow directory symlinks, matching the read-side discovery scope."
-  (unless (and (file-readable-p directory) (file-accessible-directory-p directory))
-    (error "QMD discovery: unreadable directory %s" directory))
-  (let (files)
-    (dolist (file (directory-files directory t directory-files-no-dot-files-regexp))
-      (cond ((file-directory-p file)
-             (unless (file-symlink-p file)
-               (setq files (nconc files (org-wiki-qmd--root-files file)))))
-            ((string-suffix-p ".org" file) (push file files))))
-    files))
-
 (defun org-wiki-qmd--discover ()
   "Return completely discovered files, or signal without modifying caches."
   (unless (file-directory-p org-wiki-root)
     (error "QMD discovery: wiki root does not exist"))
-  (let ((files (org-wiki-qmd--root-files org-wiki-root)))
+  (let ((files (org-wiki--strict-org-files org-wiki-root)))
     (when (eq org-wiki-qmd-discovery-scope 'root-and-roam)
       (unless (and (fboundp 'org-roam-db-query)
                    (boundp 'org-roam-db-location)

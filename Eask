@@ -10,9 +10,9 @@
 (package-file "org-wiki.el")
 
 (files "org-wiki.el" "org-wiki-health.el" "org-wiki-mcp.el"
-       "org-wiki-commands.el" "org-wiki-gptel.el" "org-wiki-qmd.el" "org-wiki-memory.el")
+       "org-wiki-commands.el" "org-wiki-gptel.el" "org-wiki-qmd.el" "org-wiki-memory.el" "org-wiki-digest.el")
 
-(script "test" "eask test ert org-wiki-test.el org-wiki-commands-test.el org-wiki-gptel-test.el org-wiki-qmd-test.el org-wiki-memory-test.el")
+(script "test" "eask test ert org-wiki-test.el org-wiki-commands-test.el org-wiki-gptel-test.el org-wiki-qmd-test.el org-wiki-memory-test.el org-wiki-digest-test.el")
 
 (source "gnu")
 (source "melpa")
@@ -22,6 +22,7 @@
 (depends-on "org-roam" "2.2")
 (depends-on "org-ql" "0.7")
 (depends-on "mcp-server-lib" "0.5")
+(depends-on "agent-shell" "0.99.14")
 
 (development
  (depends-on "ert")
