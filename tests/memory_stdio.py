@@ -148,6 +148,8 @@ class MemoryStdioTest(unittest.TestCase):
                 worktree.call("read", **key)
             personal = other.call("remember", **data, scope="personal")
             self.assertEqual(main.call("read", id=personal["id"])["scope"], "personal")
+            with_null_key = main.call("remember", **data, request_key=None)
+            self.assertIn("id", with_null_key)
 
 
 if __name__ == "__main__":

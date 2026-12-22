@@ -187,34 +187,47 @@ Set to zero to disable automatic links on new and revised memories."
                      (member (file-name-directory path) visible)))
         (with-temp-buffer
           (insert-file-contents path)
-          (setq buffer-file-name path)
           (delay-mode-hooks (org-mode))
-          (when-let* ((pos (org-find-entry-with-id id)))
-            (goto-char pos)
-            (when (and (org-roam-db-node-p)
-                       (or (member (file-name-directory path) visible)
-                           (not (org-entry-get (point-min) "MEMORY_SCOPE"))))
-              (let ((names (cons (org-wiki-memory--indexed-title)
-                                 (ignore-errors (split-string-and-unquote
-                                                 (or (org-entry-get nil "ROAM_ALIASES") ""))))))
-                ;; A legacy file ID can refer to its first wiki heading.
-                (unless (or (org-at-heading-p) (org-wiki--file-node-p))
-                  (when-let* ((heading (car (org-wiki--node-positions))))
-                    (goto-char heading)))
-                (when-let* ((canonical (org-entry-get nil "ID"))
-                            ((or (equal canonical id)
-                                 (and (org-roam-db-node-p)
-                                      (org-roam-db-query
-                                       [:select id :from nodes :where (= id $s1) :and (= file $s2)]
-                                       canonical file)))))
-                  (list :id canonical :title (org-wiki-memory--indexed-title)
-                        :names (mapcar #'downcase names)))))))))))
+          (set-buffer-modified-p nil)
+          (let ((buffer-file-name path))
+            (when-let* ((pos (org-find-entry-with-id id)))
+              (goto-char pos)
+              (when (and (org-roam-db-node-p)
+                         (or (member (file-name-directory path) visible)
+                             (not (org-entry-get (point-min) "MEMORY_SCOPE"))))
+                (let ((names (cons (org-wiki-memory--indexed-title)
+                                   (ignore-errors (split-string-and-unquote
+                                                   (or (org-entry-get nil "ROAM_ALIASES") ""))))))
+                  ;; A legacy file ID can refer to its first wiki heading.
+                  (unless (or (org-at-heading-p) (org-wiki--file-node-p))
+                    (when-let* ((heading (car (org-wiki--node-positions))))
+                      (goto-char heading)))
+                  (when-let* ((canonical (org-entry-get nil "ID"))
+                              ((or (equal canonical id)
+                                   (and (org-roam-db-node-p)
+                                        (org-roam-db-query
+                                         [:select id :from nodes :where (= id $s1) :and (= file $s2)]
+                                         canonical file)))))
+                    (list :id canonical :title (org-wiki-memory--indexed-title)
+                          :names (mapcar #'downcase names))))))))))))
 
 (defun org-wiki-memory--inside-name-p (text offset)
   "Return non-nil if OFFSET falls inside an ASCII identifier in TEXT."
   (and (< 0 offset (length text))
        (string-match-p "[a-zA-Z0-9_][a-zA-Z0-9_]"
                        (substring text (1- offset) (1+ offset)))))
+
+(defun org-wiki-memory--name-mentioned-p (name text)
+  "Return non-nil if NAME appears in TEXT outside ASCII identifiers."
+  (let ((len (length name))
+        (start 0)
+        found)
+    (while (and (not found) (setq start (string-search name text start)))
+      (if (or (org-wiki-memory--inside-name-p text start)
+              (org-wiki-memory--inside-name-p text (+ start len)))
+          (setq start (1+ start))
+        (setq found t)))
+    found))
 
 (defun org-wiki-memory--link-matches (file self text rows)
   "Find unique mentions in TEXT among indexed ROWS for memory FILE and SELF."
@@ -231,7 +244,8 @@ Set to zero to disable automatic links on new and revised memories."
       (let ((offset (gethash id explicit))
             (names (cl-loop for raw in (delq nil (list title alias))
                             for name = (downcase raw)
-                            when (and (> (length name) 1) (string-search name folded))
+                            when (and (> (length name) 1)
+                                      (org-wiki-memory--name-mentioned-p name folded))
                             collect name)))
         (when (and (not (equal id self)) (or offset names))
           ;; Open only textual hits and reuse targets matched by several aliases.
@@ -639,7 +653,7 @@ Unregistering the server releases its registry, so reusing its ID is safe.")
     (let ((context org-wiki-memory--context)
           (json-null nil))
       (unless (member operation '("read" "search"))
-        (push (cons 'request (or request-key (org-id-uuid))) context))
+        (push (cons 'request (or (and (not (eq request-key :null)) request-key) (org-id-uuid))) context))
       (setq args (seq-filter #'cdr args))
       (dolist (field args)
         (pcase-let ((`(,key . ,value) field))
