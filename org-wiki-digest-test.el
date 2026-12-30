@@ -620,5 +620,24 @@
                (should (equal saved (org-wiki-digest--disk output)))
                (should (equal state (org-wiki-digest--disk cache)))))))))))
 
+(ert-deftest org-wiki-digest-test-skips-forgotten-memory ()
+  (let* ((text (concat ":PROPERTIES:\n:ID: mem-1\n:WIKI_KIND: Memory\n"
+                       ":MEMORY_FORGOTTEN: abc\n:ROAM_EXCLUDE: t\n:END:\n"
+                       "#+title: Forgotten Memory\n\n* Body\n: secret\n"))
+         (parsed (org-wiki-digest--parse-file "/tmp/mem-1.org" text)))
+    (should (equal parsed '(nil)))))
+
+(ert-deftest org-wiki-digest-test-ignores-wiki-index ()
+  (org-wiki-digest-test--with-wiki
+   (let* ((index (expand-file-name "wiki-index.org" org-wiki-root))
+          (a (org-wiki-digest-test--file
+              "a.org" (org-wiki-digest-test--note "Note A" "a" "Body A.")))
+          (_ (org-wiki-digest-test--file
+              "wiki-index.org"
+              ":PROPERTIES:\n:ID: idx-should-ignore\n:END:\n#+title: Index\n"))
+          (nodes (org-wiki-digest--nodes (list a index) output)))
+     (should (gethash "a" nodes))
+     (should-not (gethash "idx-should-ignore" nodes)))))
+
 (provide 'org-wiki-digest-test)
 ;;; org-wiki-digest-test.el ends here

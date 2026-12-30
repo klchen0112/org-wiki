@@ -8,13 +8,69 @@
 
 写入来源为 `mcp/<服务名>`。客户端可以提供 `request_key` 重试同一请求，省略时由 Emacs 生成 UUID。重放需沿用同一服务名，独立写入应使用不同的键。[接入与迁移指南](agent-memory.md)
 
+### 纯终端接入（拟议）
+
+目标是在 SSH 或无桌面的机器上使用现有五个 MCP 工具。项目固定的 stdio 脚本对每条 JSON-RPC 消息都调用 `emacsclient -e`，把请求交给已注册工作区的 Emacs 进程。读和写共用这条路径。进入 Emacs 后，记忆模块检查文件锁、未保存编辑和内容版本，再用同目录临时文件和重命名完成写入。[上游脚本](https://github.com/laurynas-biveinis/mcp-server-lib.el/blob/e93ef3a2c0b9d4e965321608f2b1c19ea655bb52/emacs-mcp-stdio.sh#L148-L155) · [写入实现](../org-wiki-memory.el)
+
+建议在接入指南中补充无桌面的部署示例。已有 Emacs server 的用户可直接复用该实例及其工作区绑定。首次部署时，可在加载 org-wiki 的初始化配置中调用 `org-wiki-memory-enable`，然后在终端启动 `emacs --daemon=org-wiki`。客户端配置使用上游脚本，加上 `--socket=org-wiki --server-id=memory-wiki`。前者选择 Emacs 实例，后者选择该实例中已注册的工作区。运行脚本的环境需要能在 `PATH` 中找到 `emacsclient`，并能访问该实例的 socket。[GNU Emacs 服务说明](https://www.gnu.org/software/emacs/manual/html_node/emacs/Emacs-Server.html)
+
+可分两步排查部署问题。在客户端的运行环境中执行 `command -v emacsclient` 确认程序路径，再用 `emacsclient -s org-wiki -e '(emacs-pid)'` 确认 socket 可达。验收时从同一环境通过 MCP 创建一条临时项目记忆，并按返回的 ID 读回。仓库已有使用无界面 Emacs 和上游脚本的集成测试。[stdio 集成测试](../tests/memory_stdio.py)
+
+本方案的实施范围是接入指南。若部署环境只有 Emacs、允许启动短进程，但无法提供 `emacsclient` 或共享 socket，可另行设计一次性 `emacs --batch` 命令，从标准输入读取 JSON，显式提供工作区、Wiki 根目录和稳定的写入来源，复用现有 Elisp 存储函数。这适合 shell 调用。每次执行都会加载依赖，独立进程也无法查看其他 Emacs 的未保存缓冲区，需要验证跨进程文件锁、重试和索引一致性。需要现有 MCP 工具的客户端仍须满足上游 stdio 脚本的连接条件。
+
+## 显式保存和修订记忆
+
+用户可以点名 `$org-wiki-remember`，也可以说“记住这个决定”或“把上次那条记忆改为……”。[记忆技能](../.agents/skills/org-wiki-remember/SKILL.md) 直接使用客户端已连接、绑定目标工作区的记忆 MCP 服务。
+
+- **新建。** 从用户指定的内容提取一条结论，填写 `title`、`summary`、`body` 和 `category`，调用 `org_memory_remember`。例如，“记住本项目的离线索引用 SQLite”对应 `project` 和 `decision`，“记住我在所有项目里都偏好中文回复”对应 `personal` 和 `preference`。默认范围沿用 `project`。
+- **修订。** 有 Org ID 时直接调用 `org_memory_read`，只有描述时先用 `org_memory_search` 定位。目标有歧义时让用户选择。根据读回的完整记录应用所请求的修改，将当前 `revision` 作为 `expected_revision` 调用 `org_memory_update`。遇到版本冲突时重新读取，保留并发编辑。
+- **重试和回执。** 每次独立写入生成一个 `request_key`。超时后重试同一次写入时复用服务、键和全部参数。收到成功结果后，用返回的范围、标题和 Org ID 链接向用户确认；结果仍未知时如实说明。
+
+## Codex 和 Pi 的项目记忆自动写入
+
+Codex 和 Pi 在 `~/open/org-wiki` 工作区通过本机 `http://127.0.0.1:8808/mcp` 共用项目记忆。Emacs 将五个工具注册在 `org-wiki` 下。此前代理使用了 `--server-id=org-wiki-memory`，导致握手成功后调用 `tools/list` 返回 `-32601 Method not found`。
+
+1. 在本机 dotfiles 的 `modules/llm/org-wiki-mcp.nix` 将上游参数改为 `--server-id=org-wiki`，应用到当前用户服务并重启代理，使它重新读取 Emacs 的工具能力。客户端继续使用当前地址。
+2. 在本仓库的 `AGENTS.md` 写明共同触发条件：用户敲定长期项目决策、明确持续适用的项目偏好，或本次工作验证了一条可复用的项目经验时，客户端在当轮结束前主动保存。候选方案和一次性进度跳过。自动记录使用项目范围，个人记忆沿用用户显式指定的流程。
+3. 将上节手动 skill 扩展为两种入口共用的写入流程。自动保存前先按主题检索，已有相同结论则复用，结论有明确修订则读取当前版本后更新，新结论调用 `org_memory_remember`。项目指令明确要调用的 MCP 工具，使两端即使只加载项目指令也能执行。成功后给出 Org ID 链接。
+
+验收先检查原 HTTP 端点列出的工具名称，再从项目目录各开一个新的 Codex 和 Pi 会话，以明确标识为验收数据的项目决定触发写入，输入不含“记住”等保存指令。检查两端的实际工具调用，用另一端按 ID 读回，并验证重复结论复用已有记录。完成后用 `org_memory_forget` 清理本次产生的验收记录。
+
+### 验收发现：读取关联节点时关闭临时缓冲区
+
+两端已经能够发现五个工具，并在项目决策定稿时主动调用写工具。Pi 的一条写入在客户端超时后落盘，另一个 Pi 会话复用了其 ID。Codex 通过 MCP 读回了这条记录。Codex 自己的写入获得单次批准后也发生超时。对相同文本只读重跑关联匹配，捕获到调用链 `org-wiki-memory--link-target → kill-buffer → kill-buffer--possibly-save → read-from-minibuffer`。Emacs 询问是否关闭已修改的临时缓冲区，后台 MCP 请求随之等待。
+
+已实施以下修复：
+
+1. 在 `org-wiki-memory--link-target` 读取候选 Org 文件的临时缓冲区中，先执行 `(delay-mode-hooks (org-mode))` 和 `(set-buffer-modified-p nil)`，再用 `let` 动态绑定 `buffer-file-name`。正常返回或异常退出时都会自动恢复 `buffer-file-name` 为 `nil`，然后再由 `with-temp-buffer` 释放缓冲区，避免触发 `kill-buffer--possibly-save` 提示以及 `recentf` / `save-place` 等 `kill-buffer-hook` 污染。用户正在编辑的缓冲区及文件内容继续由现有锁和版本检查保护。
+2. 在 `org-wiki-memory--link-matches` 中增加 `org-wiki-memory--name-mentioned-p` 预先校验 ASCII 标识符边界，避免像 `on` 这样的短标题因出现在 `Sonarr`、`Python`、`config`、`version` 等词内部而反复打开并解析无关文件。
+3. 在 `org-wiki-memory--invoke` 中处理 `request_key` 为 JSON `null`（`:null`）的情况，回退生成 UUID，避免报错 `invalid_field: request`。
+
+在 `org-wiki-memory-test.el` 中新增 `org-wiki-memory-link-target-no-save-prompt` 回归测试，拦截 `kill-buffer--possibly-save` 与 minibuffer 提示，并在 `kill-buffer-hook` 中断言临时缓冲区的 `buffer-file-name` 和 `buffer-modified-p` 均为 `nil`，同时覆盖短词边界过滤与 `:null` `request_key`；在 `tests/memory_stdio.py` 中补充 `request_key=None` 的集成断言。
+
+## Antigravity MCP 接入
+
+目标是为 Antigravity 接入 `org-wiki-memory` 的五个项目/个人记忆工具（`org_memory_*`），使 Antigravity 与同一工作区的其他 MCP 客户端共用 Emacs 记忆后端以及本仓库的 `AGENTS.md` / `org-wiki-remember` 记忆规则。
+
+### 方案
+
+1. **仓库通用文档走直接 stdio。** 在 [接入与迁移指南](agent-memory.md) 的「标准 MCP 接入」小节补充 Antigravity 的 `mcp_config.json` 示例（复用 `mcp-server-lib` 自带的 `emacs-mcp-stdio.sh --server-id=<服务名>`），并说明全局 `~/.gemini/config/mcp_config.json` 与工作区插件 `.agents/plugins/<插件名>/mcp_config.json` 的作用域差异。
+2. **本机 dotfiles 统一复用常驻 Streamable HTTP 端点。** 本机已通过 dotfiles 的 `modules/llm/org-wiki-mcp.nix` 常驻暴露 `http://127.0.0.1:8808/mcp`（底层仍通过 `emacs-mcp-stdio.sh --server-id=org-wiki` 连接 Emacs）。在 `~/dotfiles/modules/llm/google.nix` 中引用 `lib/org-wiki-mcp.nix`，通过 Home Manager `home.activation.antigravityOrgWikiMemory` 用 `jq` 将 `mcpServers.org_wiki_memory`（`url: "http://127.0.0.1:8808/mcp"`）原子合并写入 `~/.gemini/config/mcp_config.json`，保留手工添加的其他 MCP 条目，与 Codex / DSH / Pi 保持一致。
+
+### 影响范围与验收
+
+- **仓库内改动**：仅更新 `docs/agent-memory-design.md` 与 `docs/agent-memory.md`，不改动 Elisp 代码、测试或构建配置。
+- **本机 dotfiles 改动**：更新 `~/dotfiles/modules/llm/google.nix`；不再需要手工在 `~/.local/share/emacs/` 单独保留 `emacs-mcp-stdio.sh`。
+- **验收**：检查 dotfiles 配置求值与 Home Manager 激活后的 `~/.gemini/config/mcp_config.json` 内容为合法 JSON 且指向 `http://127.0.0.1:8808/mcp`；向 `http://127.0.0.1:8808/mcp` 执行一次 MCP `initialize` + `tools/list` 握手，确认返回 5 个 `org_memory_*` 工具。新开或刷新 Antigravity 会话后即可加载该 MCP 服务。
+- **回退**：从 `~/dotfiles/modules/llm/google.nix` 移除 `antigravityOrgWikiMemory` 并从 `~/.gemini/config/mcp_config.json` 删除 `org_wiki_memory` 条目即可断开，不影响已有 Org 记忆文件及其他客户端。
+
 ## 存储、召回与纠正
 
 - **存储范围。** 每条记忆有稳定的 Org ID。总结直接以 `WIKI_KIND` 标记为道、法或术，原始观察使用 `Memory`。项目记忆位于 `org-wiki-root/agent-memory/<项目键>/`，可跨项目使用的个人记忆位于同级 `personal/`。项目键取自规范化路径的哈希，同一 Git 仓库的多个 worktree 共用 Git 公共目录，普通目录各自独立。搜索和按 ID 操作都限定在当前项目与个人目录。
 - **文件名。** 新记忆使用 `YYYYMMDDTHHMMSSZ-<12 位哈希>-<ID 后缀>.org`。时间戳为 UTC，短哈希包含记忆内容、服务来源和请求标识，以区分同一秒内的独立写入。重试和更新沿用已有文件名，旧格式 `<Org ID>.org` 也可以继续使用。
 - **召回。** Emacs 统一选择检索后端。启用 qmd 后，记忆搜索与普通 Wiki 搜索共用索引和后端设置。Emacs 只接受当前项目及个人目录中的记忆，验证原始 Org 记录后按 qmd 排名返回。qmd 关闭、失败或没有可用结果时，Emacs 在同一范围内做文字匹配。
 - **并发修改。** 读取结果带内容版本。纠正和遗忘都要提交 `expected_revision`。若用户已在 Emacs 保存了新内容，旧版本会触发冲突，调用方应重读后再修改。未保存编辑也会阻止覆盖。后端在文件锁内原子替换文件，纠正时保留原始来源并记录最后编辑者。
-- **遗忘与故障。** 遗忘会用包含遗忘操作指纹和创建键的标记替换记录内容，后续搜索和按 ID 读取都无法取回正文。此前注入宿主会话的摘要和用户备份按各自的保留策略处理。Emacs 离线时，客户端需待其恢复后重连。
+- **遗忘与故障。** 遗忘采用属性软遗忘：保留原 Org 正文、`:ID:`、`:WIKI_KIND:` 和创建键，在属性抽屉写入 `:MEMORY_FORGOTTEN:`（操作指纹）与 `:ROAM_EXCLUDE: t`，在记忆工具、普通 Wiki、Org-roam 反链、Digest 和 qmd 中统一排除，并继续兼容历史 `Forgotten ...` 墓碑文件。此前注入宿主会话的摘要和用户备份按各自的保留策略处理。Emacs 离线时，客户端需待其恢复后重连。
 
 ### 由 Org 生成记忆文件 ID
 
@@ -48,7 +104,45 @@
 | 更新内容，候选检索成功 | 用新匹配替换 `* Relations`。刷新索引后，被删去的链接也从目标的反链中消失。零命中时省略该段，`related_ids` 返回 `[]`。 |
 | 已启用匹配，但候选索引不可用或查询失败 | 新记忆仍可保存，`related_ids` 为 `[]`。修订已有记忆时保留原关系，等索引可用后再次更新才按新文本匹配。 |
 | 文件已保存，反链索引刷新失败 | 已保存的链接和内容版本仍可读取。重放同一写入请求会复用已有记录，并重试刷新索引。 |
-| 遗忘记忆 | 文件内容替换为遗忘操作指纹和创建键。索引刷新后，从该记忆出发的链接及对应反链一并移除。 |
+| 遗忘记忆 | 在属性抽屉写入 `:MEMORY_FORGOTTEN:` 与 `:ROAM_EXCLUDE: t` 并保留正文。索引刷新后，节点及其反链一并从 Org-roam 移出。 |
+
+## 记忆属性软遗忘
+
+### 改动目标
+
+将 `org_memory_forget` 从覆写非 Org 墓碑文件（`Forgotten ...`）改为**保留原 Org 文件正文与结构、仅在文件头属性抽屉添加软遗忘标记**：
+
+- 已遗忘记忆在 Emacs 中仍为合法 Org 文件，可读、可审计、误忘后可由用户人工恢复。
+- 对记忆工具、普通 Wiki 检索/健康检查/Digest、`org-roam` 反链与 `qmd` 索引统一排除，避免已遗忘内容重新参与召回或建链。
+- 保留幂等重试、防旧创建请求复活与防 ID 冲突能力，并继续兼容读取历史上已生成的 `Forgotten ...` 墓碑文件。
+
+### 方案
+
+1. **属性标记。** 遗忘时保留 `:ID:`、`:MEMORY_CREATE_KEY:`、`:WIKI_KIND:`、`:MEMORY_SCOPE:`、`:CATEGORY:`、`:MEMORY_SOURCE:`、`#+title:`、`* Summary`、`* Body` 和 `* Relations` 原文，仅在文件头属性抽屉写入以下标记并更新元数据：
+   - `:MEMORY_FORGOTTEN: <request-hash>`（本次遗忘操作指纹，用于幂等重试校验）。
+   - `:ROAM_EXCLUDE: t`（由 Org-roam 原生识别，从数据库节点与反链索引中移出）。
+   - 更新 `:UPDATED:`、`:UPDATED_BY:` 和 `:LAST_REQUEST:`。
+   - 保留 `:WIKI_KIND:` 便于用户人工删除上述两个属性后无损恢复。
+
+2. **统一排除链路。**
+   - **`org-wiki.el`**：新增 `org-wiki--forgotten-p`，在 `org-wiki-node-p`、`org-wiki--file-node-p` 和 `org-wiki--node-positions` 中排除带 `:MEMORY_FORGOTTEN:` 的节点。普通 Wiki 搜索、`org-wiki-read-node`、`org-wiki-node-metadata`（报 `:not_a_wiki_node`）、`org-wiki-health` 健康检查和交互命令随之自动排除。
+   - **`org-wiki-qmd.el`**：`org-wiki-qmd--snapshot` 依赖 `org-wiki--node-positions`，下次同步时不再导出该节点，并由 `org-wiki-qmd--sync` 自动删除对应 `nodes/<hash>.md` 缓存与索引条目。同步前 `org-wiki-qmd--validate-node` 因 `(org-wiki-node-p)` 返回 `nil` 会立即过滤旧命中；`org-wiki-qmd-status` 通过原文件字节哈希变化提示需要重新同步。
+   - **`org-wiki-memory.el`**：`org-wiki-memory--record` 在解析 `:PROPERTIES:` 时遇到 `:MEMORY_FORGOTTEN:` 返回 `(:forgotten <fingerprint>)`（与旧墓碑结构一致，并继续兼容读取历史 `Forgotten ...` 墓碑）；`org-wiki-memory--stored-key` 正常从属性抽屉读取 `:MEMORY_CREATE_KEY:`。遗忘继续沿用文件锁、未保存编辑检查、`expected_revision` 乐观锁、同目录临时文件原子替换和已打开 buffer 的自动 `revert-buffer`。落盘后调用 `org-roam-db-update-file`，借助 `:ROAM_EXCLUDE: t` 移出 Org-roam 节点和反链，后续写入记忆的自动建链也不再匹配该记忆。遗忘后 `org_memory_read`、`org_memory_update`、不同参数的 `org_memory_forget` 以及旧 `org_memory_remember` 重放均返回 `:unknown_id`；同服务同 `request_key` 同参数的 `org_memory_forget` 重放保持幂等返回 `{:id ..., :forgotten t}`。
+   - **`org-wiki-digest.el`**：`org-wiki-digest--parse-file` 跳过带 `:MEMORY_FORGOTTEN:` 的文件节点，确保已遗忘记忆不进入总览摘要与实体提取。
+
+3. **语义边界与人工恢复。**
+   - 软遗忘不再物理擦除磁盘正文。若误存了敏感信息或需要彻底删除，用户需手工删除对应 `.org` 文件（并按需清理备份与 Git 历史）。
+   - 人工恢复只需在 Emacs 中打开该文件，删去 `:MEMORY_FORGOTTEN:` 和 `:ROAM_EXCLUDE:` 属性并保存，随后刷新 Org-roam 与 qmd 索引即可恢复可见。
+
+### 影响范围与验收
+
+- **涉及文件**：`org-wiki.el`、`org-wiki-memory.el`、`org-wiki-digest.el`、`org-wiki-memory-test.el`（及按需调整 `tests/memory_stdio.py`）、`docs/agent-memory.md`。无需改动 `org-wiki-qmd.el` 的排除逻辑。
+- **验收要点**：
+  1. 遗忘后文件正文、`* Summary`、`* Body`、`* Relations` 与 `:ID:`、`:WIKI_KIND:`、`:MEMORY_CREATE_KEY:` 均完整保留，属性抽屉写入 `:MEMORY_FORGOTTEN:` 和 `:ROAM_EXCLUDE: t`。
+  2. 记忆检索（本地与 qmd 同步前后）、`org_memory_read`/`update`、普通 Wiki 搜索/读取/元数据/健康检查及 Digest 均排除该记忆。
+  3. Org-roam 索引更新后，该记忆节点及其对其他节点的反链被移除，新建其他记忆时不会自动链接到它。
+  4. `org_memory_forget` 重试保持幂等，旧 `org_memory_remember` 重放返回 `:unknown_id`，历史 `Forgotten ...` 墓碑文件仍可正确识别。
+  5. 运行 `org-wiki-qmd-sync` 后对应 `nodes/<hash>.md` 被移除；手工删除 `:MEMORY_FORGOTTEN:` 与 `:ROAM_EXCLUDE:` 后节点恢复参与搜索与同步。
 
 ## 实现验证
 

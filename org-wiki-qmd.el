@@ -21,6 +21,9 @@
 
 (declare-function org-roam-db-query "org-roam-db")
 (declare-function org-wiki-memory--script-file "org-wiki-memory" (file root path))
+(defvar org-roam-directory)
+(defvar org-wiki-memory-after-mutate-hook)
+(defvar org-wiki-index-file)
 
 (defgroup org-wiki-qmd nil
   "Optional local qmd search."
@@ -74,6 +77,30 @@ Keys are :embed, :generate and :rerank.  Vsearch needs :embed and
 Embedding maintenance only needs :embed.  Paths are pinned in the state so
 queries never download models or silently change embedding models."
   :type 'plist :group 'org-wiki-qmd)
+
+(defcustom org-wiki-qmd-autosync-debounce 2
+  "Seconds to debounce automatic qmd sync after saves or memory writes."
+  :type 'number :group 'org-wiki-qmd)
+
+(defcustom org-wiki-qmd-autosync-interval 300
+  "Seconds between periodic automatic qmd sync checks, or nil to disable."
+  :type '(choice (const :tag "Disabled" nil) number)
+  :group 'org-wiki-qmd)
+
+(defcustom org-wiki-qmd-autosync-embed t
+  "Whether automatic sync runs embed after sync in vector modes.
+Embedding only runs when all required local models are configured and readable."
+  :type 'boolean :group 'org-wiki-qmd)
+
+(defvar org-wiki-qmd--autosync-timer nil
+  "Periodic timer for `org-wiki-qmd-autosync-mode'.")
+(defvar org-wiki-qmd--autosync-debounce-timer nil
+  "Debounce timer for `org-wiki-qmd-autosync-mode'.")
+(defvar org-wiki-qmd--autosync-job nil
+  "Active background autosync job plist, or nil when idle.")
+(defvar org-wiki-qmd--autosync-pending nil
+  "Non-nil when another autosync trigger arrived during an active job.")
+(defvar org-wiki-qmd-autosync-mode)
 
 (defconst org-wiki-qmd--version "2.8.3"
   "Baseline CLI version used by packaged builds.")
@@ -237,29 +264,39 @@ A leftover claim directory fails closed and requires owner inspection."
            (list :pid (emacs-pid) :host (system-name) :token token :children [])))
       (delete-directory claim t))))
 
-(defun org-wiki-qmd--lock (function)
-  "Call FUNCTION with the cross-process maintenance lock held.
-Retain the lock until all recorded maintenance processes have stopped."
+(defun org-wiki-qmd--lock-acquire ()
+  "Acquire the cross-process maintenance lock and return its token."
   (let ((dir (org-wiki-qmd--path "maintenance.lock"))
         (token (format "%s-%s" (emacs-pid) (float-time))))
     (org-wiki-qmd--acquire-lock dir token)
-    (let ((org-wiki-qmd--lock-token token))
-      (unwind-protect
-          (funcall function)
-        (let ((owner (org-wiki-qmd--read "maintenance.lock/owner.json")))
-          (when (equal token (plist-get owner :token))
-            (if-let* ((children (org-wiki-qmd--live-processes owner)))
-                (progn
-                  ;; This Emacs has finished the task, but an orphan may still
-                  ;; write the index.  A retry may reclaim only after it stops.
-                  (org-wiki-qmd--write
-                   "maintenance.lock/owner.json"
-                   (list :pid (emacs-pid) :host (system-name) :token token
-                         :children (vconcat (delete-dups
-                                             (append (plist-get owner :children) children)))
-                         :finished t))
-                  (message "QMD child processes still running; retaining lock %s" dir))
-              (delete-directory dir t))))))))
+    token))
+
+(defun org-wiki-qmd--lock-release (token)
+  "Release maintenance lock TOKEN when no recorded child processes remain."
+  (let ((dir (org-wiki-qmd--path "maintenance.lock"))
+        (owner (org-wiki-qmd--read "maintenance.lock/owner.json")))
+    (when (equal token (plist-get owner :token))
+      (if-let* ((children (org-wiki-qmd--live-processes owner)))
+          (progn
+            ;; This Emacs has finished the task, but an orphan may still
+            ;; write the index.  A retry may reclaim only after it stops.
+            (org-wiki-qmd--write
+             "maintenance.lock/owner.json"
+             (list :pid (emacs-pid) :host (system-name) :token token
+                   :children (vconcat (delete-dups
+                                       (append (plist-get owner :children) children)))
+                   :finished t))
+            (message "QMD child processes still running; retaining lock %s" dir))
+        (delete-directory dir t)))))
+
+(defun org-wiki-qmd--lock (function)
+  "Call FUNCTION with the cross-process maintenance lock held.
+Retain the lock until all recorded maintenance processes have stopped."
+  (let* ((token (org-wiki-qmd--lock-acquire))
+         (org-wiki-qmd--lock-token token))
+    (unwind-protect
+        (funcall function)
+      (org-wiki-qmd--lock-release token))))
 
 (defun org-wiki-qmd--children (pid)
   "Return descendants of PID, including reparented process-group members.
@@ -310,6 +347,18 @@ Check process groups too: a launcher can exit before its children are polled."
            org-wiki-qmd-output-limit)
     (error "QMD output limit exceeded")))
 
+(defun org-wiki-qmd--process-environment (directory)
+  "Return a copy of `process-environment' isolated for DIRECTORY."
+  (let ((process-environment (copy-sequence process-environment)))
+    (setenv "QMD_CONFIG_DIR" (org-wiki-qmd--path "config"))
+    (setenv "INDEX_PATH" (org-wiki-qmd--path "qmd/index.sqlite"))
+    (setenv "XDG_CACHE_HOME" (org-wiki-qmd--path "runtime"))
+    (setenv "PWD" directory)
+    (dolist (pair '((:embed . "QMD_EMBED_MODEL")
+                    (:generate . "QMD_GENERATE_MODEL") (:rerank . "QMD_RERANK_MODEL")))
+      (setenv (cdr pair) (plist-get org-wiki-qmd-models (car pair))))
+    process-environment))
+
 (defun org-wiki-qmd--run (args timeout)
   "Run qmd with argument list ARGS and TIMEOUT seconds.
 Use pipes, isolated paths, bounded output, and interruptible waiting.
@@ -317,7 +366,7 @@ Return stdout; signal on failure and propagate user quits."
   (unless (and (numberp timeout) (> timeout 0))
     (error "QMD timeout must be positive"))
   (let* ((default-directory (org-wiki-qmd--directory))
-         (process-environment (copy-sequence process-environment))
+         (process-environment (org-wiki-qmd--process-environment default-directory))
          (coding-system-for-read 'utf-8-unix)
          (coding-system-for-write 'utf-8-unix)
          (stdout (generate-new-buffer " *org-wiki-qmd-out*"))
@@ -325,13 +374,6 @@ Return stdout; signal on failure and propagate user quits."
          (deadline (+ (float-time) timeout))
          (next-report 0)
          process)
-    (setenv "QMD_CONFIG_DIR" (org-wiki-qmd--path "config"))
-    (setenv "INDEX_PATH" (org-wiki-qmd--path "qmd/index.sqlite"))
-    (setenv "XDG_CACHE_HOME" (org-wiki-qmd--path "runtime"))
-    (setenv "PWD" default-directory)
-    (dolist (pair '((:embed . "QMD_EMBED_MODEL")
-                    (:generate . "QMD_GENERATE_MODEL") (:rerank . "QMD_RERANK_MODEL")))
-      (setenv (cdr pair) (plist-get org-wiki-qmd-models (car pair))))
     (unwind-protect
         (progn
           (setq process
@@ -376,6 +418,96 @@ Return stdout; signal on failure and propagate user quits."
       (when-let* ((pipe (get-buffer-process stderr))) (delete-process pipe))
       (kill-buffer stdout)
       (kill-buffer stderr))))
+
+(defun org-wiki-qmd--run-async (args timeout callback)
+  "Run qmd asynchronously with ARGS and TIMEOUT seconds, then call CALLBACK.
+CALLBACK receives (STDOUT ERROR-MESSAGE), with ERROR-MESSAGE nil on success.
+Returns a plist with a :cancel function to abort the subprocess."
+  (if (not (and (numberp timeout) (> timeout 0)))
+      (progn
+        (funcall callback nil "QMD timeout must be positive")
+        (list :cancel #'ignore))
+    (let* ((default-directory (org-wiki-qmd--directory))
+           (process-environment (org-wiki-qmd--process-environment default-directory))
+           (coding-system-for-read 'utf-8-unix)
+           (coding-system-for-write 'utf-8-unix)
+           (lock-token org-wiki-qmd--lock-token)
+           (stdout (generate-new-buffer " *org-wiki-qmd-async-out*"))
+           (stderr (generate-new-buffer " *org-wiki-qmd-async-err*"))
+           process timer poll done)
+      (cl-labels
+          ((cleanup (kill-proc)
+             (when (timerp timer) (cancel-timer timer) (setq timer nil))
+             (when (timerp poll) (cancel-timer poll) (setq poll nil))
+             (when (and kill-proc process (process-live-p process))
+               (dolist (pid (org-wiki-qmd--children (process-id process)))
+                 (ignore-errors (signal-process pid 'SIGKILL)))
+               (delete-process process))
+             (when-let* ((pipe (and (buffer-live-p stderr) (get-buffer-process stderr))))
+               (delete-process pipe))
+             (when (buffer-live-p stdout) (kill-buffer stdout))
+             (when (buffer-live-p stderr) (kill-buffer stderr)))
+           (finish (output err &optional kill-proc)
+             (unless done
+               (setq done t)
+               (cleanup kill-proc)
+               (funcall callback output err)))
+           (record ()
+             (when (and lock-token process (process-live-p process))
+               (let ((org-wiki-qmd--lock-token lock-token))
+                 (ignore-errors (org-wiki-qmd--record-process process)))))
+           (check-limit ()
+             (when (and (buffer-live-p stdout) (buffer-live-p stderr))
+               (condition-case err
+                   (org-wiki-qmd--check-output stdout stderr)
+                 (error (finish nil (error-message-string err) t))))))
+        (condition-case err
+            (progn
+              (setq process
+                    (make-process
+                     :name "org-wiki-qmd-async" :buffer stdout :stderr stderr
+                     :command (append (list org-wiki-qmd-program
+                                            "--index" (org-wiki-qmd--index))
+                                      args)
+                     :connection-type 'pipe :noquery t
+                     :filter (lambda (_proc chunk)
+                               (unless done
+                                 (when (buffer-live-p stdout)
+                                   (with-current-buffer stdout
+                                     (goto-char (point-max))
+                                     (insert chunk)))
+                                 (check-limit)))
+                     :sentinel
+                     (lambda (proc _event)
+                       (when (and (not done) (not (process-live-p proc)))
+                         (let ((status (process-status proc))
+                               (exit-code (process-exit-status proc))
+                               (out (and (buffer-live-p stdout)
+                                         (with-current-buffer stdout (buffer-string))))
+                               (err-text (and (buffer-live-p stderr)
+                                              (with-current-buffer stderr
+                                                (string-trim (buffer-substring-no-properties
+                                                              (point-min)
+                                                              (min (point-max) (+ (point-min) 2000))))))))
+                           (condition-case cerr
+                               (progn
+                                 (when (and (buffer-live-p stdout) (buffer-live-p stderr))
+                                   (org-wiki-qmd--check-output stdout stderr))
+                                 (cond
+                                  ((not (and (eq status 'exit) (= exit-code 0)))
+                                   (finish nil (format "QMD failed: %s" (or err-text ""))))
+                                  ((and lock-token
+                                        (org-wiki-qmd--live-processes
+                                         (org-wiki-qmd--read "maintenance.lock/owner.json")))
+                                   (finish nil "QMD exited with maintenance child processes still running"))
+                                  (t (finish out nil))))
+                             (error (finish nil (error-message-string cerr)))))))))
+              (record)
+              (setq poll (run-at-time 1 1 #'record))
+              (setq timer (run-at-time timeout nil
+                                       (lambda () (finish nil "QMD timed out" t)))))
+          (error (finish nil (error-message-string err) t)))
+        (list :cancel (lambda () (finish nil "Cancelled" t)))))))
 
 (defun org-wiki-qmd--discover ()
   "Return completely discovered files, or signal without modifying caches."
@@ -796,6 +928,228 @@ Never start a process, even when search is disabled."
                (if ready "ready" "unready") (plist-get status :nodes)
                (if (plist-get status :reason) (concat "; " (plist-get status :reason)) "")))
     status))
+
+(defun org-wiki-qmd--autosync-embed-p ()
+  "Return the local model signature when autosync should run embed."
+  (when (and org-wiki-qmd-autosync-embed
+             (memq org-wiki-qmd-search-mode '(vsearch query)))
+    (ignore-errors (org-wiki-qmd--require-models 'embed))))
+
+(defun org-wiki-qmd--autosync-up-to-date-p ()
+  "Return non-nil when the committed index matches disk without starting qmd."
+  (condition-case nil
+      (let* ((org-wiki-qmd-search-mode
+              (if (org-wiki-qmd--autosync-embed-p) org-wiki-qmd-search-mode 'search))
+             (ready (org-wiki-qmd--ready)))
+        (when ready
+          (let* ((files (org-wiki-qmd--discover))
+                 (sources (plist-get (cdr ready) :sources))
+                 (indexed-org (sort (delete-dups
+                                     (seq-filter (lambda (f) (string-suffix-p ".org" f))
+                                                 (mapcar (lambda (s) (plist-get s :file)) sources)))
+                                    #'string<)))
+            (and (equal files indexed-org)
+                 (org-wiki-qmd--sources-unchanged-p sources)))))
+    (error nil)))
+
+(defun org-wiki-qmd--autosync-finish (job &optional error-message)
+  "Finish background autosync JOB with optional ERROR-MESSAGE."
+  (when (eq job org-wiki-qmd--autosync-job)
+    (setq org-wiki-qmd--autosync-job nil)
+    (setf (plist-get job :handle) nil)
+    (setq org-wiki-qmd-last-error error-message)
+    (when-let* ((token (plist-get job :token)))
+      (ignore-errors (org-wiki-qmd--lock-release token)))
+    (when (and (not error-message) org-wiki-qmd--autosync-pending)
+      (setq org-wiki-qmd--autosync-pending nil)
+      (when org-wiki-qmd-autosync-mode
+        (org-wiki-qmd--autosync-schedule)))))
+
+(defun org-wiki-qmd--autosync-maybe-embed (job generation prev-models)
+  "Optionally run async embed for JOB after syncing GENERATION with PREV-MODELS."
+  (let ((models (org-wiki-qmd--autosync-embed-p)))
+    (if (not models)
+        (org-wiki-qmd--autosync-finish job nil)
+      (let ((state (org-wiki-qmd--read "state.json"))
+            (org-wiki-qmd--lock-token (plist-get job :token)))
+        (condition-case err
+            (progn
+              (org-wiki-qmd--write "state.json" (list :status "updating"))
+              (setf (plist-get job :handle)
+                    (org-wiki-qmd--run-async
+                     (append (list "embed" "-c" org-wiki-qmd-collection)
+                             (unless (equal models prev-models) '("--force")))
+                     org-wiki-qmd-maintenance-timeout
+                     (lambda (_out run-err)
+                       (when (eq job org-wiki-qmd--autosync-job)
+                         (condition-case cerr
+                             (cond
+                              (run-err (org-wiki-qmd--autosync-finish job run-err))
+                              ((not (equal models (org-wiki-qmd--model-signature)))
+                               (org-wiki-qmd--autosync-finish
+                                job "QMD models changed during embedding; embed again after sync"))
+                              (t
+                               (let ((updated (copy-sequence state)))
+                                 (setq updated (plist-put updated :embedded generation))
+                                 (setq updated (plist-put updated :models
+                                                          (org-wiki-qmd--model-signature)))
+                                 (org-wiki-qmd--write "state.json" updated))
+                               (org-wiki-qmd--autosync-finish job nil)))
+                           (error (org-wiki-qmd--autosync-finish
+                                   job (error-message-string cerr)))))))))
+          (error (org-wiki-qmd--autosync-finish job (error-message-string err))))))))
+
+(defun org-wiki-qmd--autosync-commit (job files snapshot generation prev-models)
+  "Validate and commit SNAPSHOT of FILES for JOB as GENERATION with PREV-MODELS."
+  (condition-case err
+      (let ((nodes (plist-get snapshot :nodes)))
+        (if (not (and (file-exists-p (org-wiki-qmd--path "qmd/index.sqlite"))
+                      (equal files (org-wiki-qmd--discover))
+                      (org-wiki-qmd--sources-unchanged-p (plist-get snapshot :sources))))
+            (progn
+              (setq org-wiki-qmd--autosync-pending t)
+              (org-wiki-qmd--autosync-finish job nil))
+          (org-wiki-qmd--write
+           "manifest.json"
+           (list :identity (org-wiki-qmd--identity)
+                 :scope (symbol-name org-wiki-qmd-discovery-scope)
+                 :generation generation :format 1
+                 :sources (vconcat (plist-get snapshot :sources))
+                 :nodes (vconcat (mapcar (lambda (node)
+                                           (list :id (plist-get node :id)
+                                                 :file (plist-get node :file)
+                                                 :path (plist-get node :path)
+                                                 :hash (plist-get node :hash)))
+                                         nodes))))
+          (org-wiki-qmd--write
+           "state.json"
+           (list :status "ready" :generation generation :time (float-time)
+                 :manifest (org-wiki-qmd--digest "manifest.json")
+                 :embedded nil :models prev-models))
+          (dolist (node nodes)
+            (condition-case verr
+                (org-wiki-qmd--validate-node node)
+              (error (push (error-message-string verr) org-wiki-qmd--diagnostics))))
+          (org-wiki-qmd--autosync-maybe-embed job generation prev-models)))
+    (error (org-wiki-qmd--autosync-finish job (error-message-string err)))))
+
+(defun org-wiki-qmd--autosync-start ()
+  "Start an asynchronous qmd sync when sources changed and no job is active."
+  (cond
+   (org-wiki-qmd--autosync-job
+    (setq org-wiki-qmd--autosync-pending t))
+   ((not org-wiki-qmd-collection)
+    (setq org-wiki-qmd-last-error "Not configured"))
+   ((org-wiki-qmd--autosync-up-to-date-p) nil)
+   (t
+    (condition-case err
+        (progn
+          (org-wiki-qmd--validate-config)
+          (org-wiki-qmd--check-owner)
+          (org-wiki-qmd--check-setup)
+          (let* ((token (org-wiki-qmd--lock-acquire))
+                 (job (list :token token :handle nil)))
+            (setq org-wiki-qmd--autosync-job job)
+            (let ((org-wiki-qmd--lock-token token))
+              (condition-case jerr
+                  (let* ((files (org-wiki-qmd--discover))
+                         (snapshot (org-wiki-qmd--snapshot files))
+                         (nodes (plist-get snapshot :nodes))
+                         (prev-models (plist-get (org-wiki-qmd--read "state.json") :models))
+                         (generation (format "%s-%s" (emacs-pid) (float-time))))
+                    (org-wiki-qmd--write "state.json"
+                                         (list :status "updating"
+                                               :generation generation
+                                               :models prev-models))
+                    (dolist (node nodes)
+                      (let ((path (concat "nodes/" (plist-get node :path))))
+                        (unless (equal (org-wiki-qmd--digest path) (plist-get node :hash))
+                          (org-wiki-qmd--write-text path (plist-get node :text)))))
+                    (dolist (path (directory-files (org-wiki-qmd--path "nodes") nil
+                                                   "\\`[a-f0-9]\\{64\\}\\.md\\'"))
+                      (unless (seq-find (lambda (node) (equal path (plist-get node :path))) nodes)
+                        (let ((file (org-wiki-qmd--path (concat "nodes/" path))))
+                          (when (file-symlink-p file) (error "Symlink in owned qmd nodes"))
+                          (delete-file file))))
+                    (setf (plist-get job :handle)
+                          (org-wiki-qmd--run-async
+                           '("update") org-wiki-qmd-maintenance-timeout
+                           (lambda (_out run-err)
+                             (when (eq job org-wiki-qmd--autosync-job)
+                               (if run-err
+                                   (org-wiki-qmd--autosync-finish job run-err)
+                                 (org-wiki-qmd--autosync-commit
+                                  job files snapshot generation prev-models)))))))
+                (error (org-wiki-qmd--autosync-finish job (error-message-string jerr)))))))
+      (error (setq org-wiki-qmd-last-error (error-message-string err)))))))
+
+(defun org-wiki-qmd--autosync-schedule (&optional delay)
+  "Schedule a debounced background qmd sync after DELAY seconds."
+  (when (timerp org-wiki-qmd--autosync-debounce-timer)
+    (cancel-timer org-wiki-qmd--autosync-debounce-timer))
+  (setq org-wiki-qmd--autosync-debounce-timer
+        (run-at-time (or delay (max 0 org-wiki-qmd-autosync-debounce))
+                     nil #'org-wiki-qmd--autosync-start)))
+
+(defun org-wiki-qmd--autosync-saved ()
+  "Schedule automatic qmd sync after saving a relevant local Org file."
+  (when (and buffer-file-name
+             (derived-mode-p 'org-mode)
+             (string-suffix-p ".org" buffer-file-name)
+             (not (file-remote-p buffer-file-name))
+             (not (and org-wiki-root
+                       (file-equal-p
+                        buffer-file-name
+                        (expand-file-name
+                         (or (bound-and-true-p org-wiki-index-file) "wiki-index.org")
+                         org-wiki-root))))
+             (or (and org-wiki-root (file-in-directory-p buffer-file-name org-wiki-root))
+                 (and (eq org-wiki-qmd-discovery-scope 'root-and-roam)
+                      (bound-and-true-p org-roam-directory)
+                      (file-in-directory-p buffer-file-name org-roam-directory))))
+    (org-wiki-qmd--autosync-schedule)))
+
+(defun org-wiki-qmd--autosync-mutated (_file _op)
+  "Schedule automatic qmd sync after a memory record is mutated."
+  (org-wiki-qmd--autosync-schedule))
+
+(defun org-wiki-qmd--autosync-periodic ()
+  "Run a periodic background qmd sync check."
+  (when org-wiki-qmd-autosync-mode
+    (org-wiki-qmd--autosync-start)))
+
+;;;###autoload
+(define-minor-mode org-wiki-qmd-autosync-mode
+  "Automatically keep the optional qmd index synced in the background.
+Runs asynchronously after saves, memory mutations, and optional periodic
+checks.  When `org-wiki-qmd-search-mode' is `vsearch' or `query' and
+local models are configured, also runs `embed' after each sync."
+  :global t :group 'org-wiki-qmd
+  (when (timerp org-wiki-qmd--autosync-timer)
+    (cancel-timer org-wiki-qmd--autosync-timer)
+    (setq org-wiki-qmd--autosync-timer nil))
+  (when (timerp org-wiki-qmd--autosync-debounce-timer)
+    (cancel-timer org-wiki-qmd--autosync-debounce-timer)
+    (setq org-wiki-qmd--autosync-debounce-timer nil))
+  (if org-wiki-qmd-autosync-mode
+      (progn
+        (add-hook 'after-save-hook #'org-wiki-qmd--autosync-saved)
+        (add-hook 'org-wiki-memory-after-mutate-hook #'org-wiki-qmd--autosync-mutated)
+        (org-wiki-qmd--autosync-schedule 0)
+        (when (and (numberp org-wiki-qmd-autosync-interval)
+                   (> org-wiki-qmd-autosync-interval 0))
+          (setq org-wiki-qmd--autosync-timer
+                (run-at-time org-wiki-qmd-autosync-interval
+                             org-wiki-qmd-autosync-interval
+                             #'org-wiki-qmd--autosync-periodic))))
+    (remove-hook 'after-save-hook #'org-wiki-qmd--autosync-saved)
+    (remove-hook 'org-wiki-memory-after-mutate-hook #'org-wiki-qmd--autosync-mutated)
+    (setq org-wiki-qmd--autosync-pending nil)
+    (when-let* ((job org-wiki-qmd--autosync-job)
+                (handle (plist-get job :handle)))
+      (funcall (plist-get handle :cancel)))
+    (when org-wiki-qmd--autosync-job
+      (org-wiki-qmd--autosync-finish org-wiki-qmd--autosync-job "Disabled"))))
 
 (provide 'org-wiki-qmd)
 ;;; org-wiki-qmd.el ends here

@@ -47,6 +47,7 @@
 (require 'mcp-server-lib)
 (require 'org-wiki)
 (require 'org-wiki-health)
+(require 'org-wiki-index)
 
 (defgroup org-wiki-mcp nil
   "MCP tool registration for org-wiki."
@@ -188,6 +189,59 @@ MCP Parameters:
   (org-wiki-mcp--with-error-handling
     (json-encode (org-wiki--backlinks id))))
 
+(defun org-wiki-mcp--parse-bool (value)
+  "Parse wire-level boolean VALUE from an MCP string parameter."
+  (and value
+       (cond ((stringp value)
+              (let ((norm (downcase (string-trim value))))
+                (and (not (string-empty-p norm))
+                     (not (member norm '("nil" "false" "0" "no"))))))
+             (t (and value t)))))
+
+(defun org-wiki-mcp--parse-index-limit (limit)
+  "Return a sane pagination limit (1..500, default 100) from LIMIT."
+  (cond ((and (integerp limit) (> limit 0)) (min limit 500))
+        ((and (stringp limit) (string-match-p "\\`[0-9]+\\'" limit))
+         (let ((n (string-to-number limit)))
+           (if (and (integerp n) (> n 0)) (min n 500) 100)))
+        (t 100)))
+
+(defun org-wiki-mcp--parse-offset (offset)
+  "Return a non-negative pagination offset (default 0) from OFFSET."
+  (cond ((and (integerp offset) (>= offset 0)) offset)
+        ((and (stringp offset) (string-match-p "\\`[0-9]+\\'" offset))
+         (let ((n (string-to-number offset)))
+           (if (and (integerp n) (>= n 0)) n 0)))
+        (t 0)))
+
+(defun org-wiki-mcp--index-tool
+    (mode kind focus_id compact include_memory limit offset)
+  "Return the deterministic Luhmann-inspired wiki index as JSON.
+Arguments MODE, KIND, FOCUS_ID, COMPACT, INCLUDE_MEMORY, LIMIT,
+and OFFSET select the index view, filters, and pagination.
+
+MCP Parameters:
+  mode - \"auto\" (default), \"entry\", or \"full\"
+  kind - optional canonical WIKI_KIND filter for full mode
+  focus_id - optional node :ID: for a 1-hop local overview
+  compact - optional boolean; when truthy omit summaries
+  include_memory - optional boolean; when truthy include memory nodes
+  limit - optional max entries in full mode (1..500, default 100)
+  offset - optional start offset in full mode (default 0)"
+  (org-wiki-mcp--with-error-handling
+    (json-encode
+     (org-wiki--index
+      :mode (and (stringp mode) (not (string-empty-p mode)) mode)
+      :kind (and (stringp kind) (not (string-empty-p kind)) kind)
+      :focus-id (and (stringp focus_id) (not (string-empty-p focus_id)) focus_id)
+      :compact (org-wiki-mcp--parse-bool compact)
+      :include-memory (if (and (stringp include_memory)
+                               (not (string-empty-p (string-trim include_memory))))
+                          (org-wiki-mcp--parse-bool include_memory)
+                        org-wiki-index-include-memory)
+      :limit (org-wiki-mcp--parse-index-limit limit)
+      :offset (org-wiki-mcp--parse-offset offset)))))
+
 (defun org-wiki-mcp--health-tool ()
   "Return deterministic structural health diagnostics for the wiki."
   (org-wiki-mcp--with-error-handling
@@ -209,6 +263,10 @@ as JSON, with tool-maintained hash properties stripped.")
     ("wiki_backlinks" org-wiki-mcp--backlinks-tool
      "Return the nodes that link to the wiki node with the given :ID:, \
 via org-roam's backlink index.")
+    ("wiki_index" org-wiki-mcp--index-tool
+     "Return a deterministic Luhmann-inspired wiki index (entry points, \
+hub degree metrics, keyword/alias register, and disconnected islands), \
+or a 1-hop local overview when focus_id is supplied.")
     ("wiki_health" org-wiki-mcp--health-tool
      "Return deterministic structural health diagnostics for all wiki \
 nodes: identity, canonical links, provenance and connectivity.  Makes no \

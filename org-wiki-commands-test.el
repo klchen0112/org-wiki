@@ -257,6 +257,7 @@ actions are intentionally not autoloaded, so they are not checked."
                           (commandp 'org-wiki-search)
                           (commandp 'org-wiki-backlinks)
                           (commandp 'org-wiki-show-metadata)
+                          (commandp 'org-wiki-index)
                           (commandp 'org-wiki-health))
                      0 1))))
     (unwind-protect
@@ -288,8 +289,23 @@ deferred `(autoload ... \\='keymap)' path."
               #'org-wiki-embark-visit)))
 
 (ert-deftest org-wiki-commands-test-health-key ()
-  "The prefix map exposes deterministic health on h."
-  (should (eq (lookup-key org-wiki-command-map "h") #'org-wiki-health)))
+  "The prefix map exposes deterministic health on h and index on i."
+  (should (eq (lookup-key org-wiki-command-map "h") #'org-wiki-health))
+  (should (eq (lookup-key org-wiki-command-map "i") #'org-wiki-index)))
+
+(ert-deftest org-wiki-commands-test-index-buffer ()
+  "`org-wiki-index' renders the read-only Org index buffer."
+  (org-wiki-test-with-fixtures
+   (org-wiki-test--write-fixture "concepts/202605131012-cas.org"
+                                 org-wiki-test--concept-node)
+   (save-window-excursion
+     (let ((idx (org-wiki-index)))
+       (should (= 1 (plist-get idx :total_nodes)))
+       (with-current-buffer "*org-wiki-index*"
+         (should (derived-mode-p 'org-mode))
+         (should buffer-read-only)
+         (should (string-match-p "Content-Addressed Storage" (buffer-string))))))
+   (when-let* ((b (get-buffer "*org-wiki-index*"))) (kill-buffer b))))
 
 ;;;; --- embark seam -------------------------------------------------
 

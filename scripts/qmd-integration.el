@@ -13,7 +13,7 @@
 
 (require 'org-wiki-qmd-test)
 (require 'org-wiki-mcp)
-(require 'org-wiki-gptel)
+(require 'org-wiki-acp)
 (require 'org-wiki-commands)
 (require 'org-wiki-memory)
 
@@ -40,11 +40,10 @@
           (ids (mapcar (lambda (node) (plist-get node :id)) nodes))
           (mcp (json-parse-string (org-wiki-mcp--search-tool query 10)
                                   :object-type 'plist :array-type 'list))
-          (gptel (json-parse-string (org-wiki-gptel--search query 10)
-                                    :object-type 'plist :array-type 'list)))
+          (acp (org-wiki-acp--retrieve query)))
      (should (equal ids '("parent")))
      (should (equal ids (mapcar (lambda (node) (plist-get node :id)) mcp)))
-     (should (equal ids (mapcar (lambda (node) (plist-get node :id)) gptel)))
+     (should (equal ids (mapcar (lambda (node) (plist-get node :id)) acp)))
      (should (equal "parent" (org-wiki-canonical-id (car ids))))
      (should (string-match-p "Parent summary" (org-wiki-read-node (car ids))))
      (save-window-excursion

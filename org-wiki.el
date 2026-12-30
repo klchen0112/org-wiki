@@ -166,7 +166,8 @@ additionally require `org-wiki-writable-p' to be non-nil before they
 will mutate."
   (org-with-point-at (or pom (point))
     (and (derived-mode-p 'org-mode)
-         (org-entry-get nil "WIKI_KIND"))))
+         (let ((kind (org-entry-get nil "WIKI_KIND")))
+           (and kind (not (org-entry-get nil "MEMORY_FORGOTTEN")) kind)))))
 
 ;;;###autoload
 (defun org-wiki-writable-p (&optional pom)
@@ -271,7 +272,9 @@ live, so later visits (and `org-wiki--visit') can reuse them safely."
 
 (defun org-wiki--file-node-p ()
   "Return the file's wiki kind at the start of a widened buffer."
-  (and (not (org-at-heading-p)) (org-entry-get nil "WIKI_KIND")))
+  (and (not (org-at-heading-p))
+       (let ((kind (org-entry-get nil "WIKI_KIND")))
+         (and kind (not (org-entry-get nil "MEMORY_FORGOTTEN")) kind))))
 
 (defvar-local org-wiki--node-positions-cache nil
   "Positions of wiki nodes at the last checked buffer modification tick.")
@@ -286,7 +289,9 @@ live, so later visits (and `org-wiki--visit') can reuse them safely."
               (headings (org-element-map (org-element-parse-buffer 'headline) 'headline
                           (lambda (heading)
                             (let ((pos (org-element-property :begin heading)))
-                              (when (org-entry-get pos "WIKI_KIND") pos))))))
+                              (when (and (org-entry-get pos "WIKI_KIND")
+                                         (not (org-entry-get pos "MEMORY_FORGOTTEN")))
+                                pos))))))
           (setq org-wiki--node-positions-cache (cons tick (append root headings))))))
     (cdr org-wiki--node-positions-cache)))
 
@@ -308,9 +313,11 @@ live, so later visits (and `org-wiki--visit') can reuse them safely."
 (defun org-wiki--goto-owner ()
   "Move to the nearest enclosing wiki node and return its kind, if any."
   (org-back-to-heading-or-point-min t)
-  (let ((kind (org-entry-get nil "WIKI_KIND")))
+  (let ((kind (let ((k (org-entry-get nil "WIKI_KIND")))
+                (and k (not (org-entry-get nil "MEMORY_FORGOTTEN")) k))))
     (while (and (not kind) (org-up-heading-safe))
-      (setq kind (org-entry-get nil "WIKI_KIND")))
+      (setq kind (let ((k (org-entry-get nil "WIKI_KIND")))
+                   (and k (not (org-entry-get nil "MEMORY_FORGOTTEN")) k))))
     (or kind (progn (goto-char (point-min)) (org-wiki--file-node-p)))))
 
 (defvar-local org-wiki--last-id-location nil
@@ -434,6 +441,20 @@ With SEPARATE-IDS, also exclude other nested ID-bearing notes."
          (progn (org-end-of-subtree t t) (point)) separate-ids)
       (org-wiki--owned-region-text (point-min) (point-max) separate-ids))))
 
+(defun org-wiki--id-links-in-node ()
+  "Return id-link targets owned by the current file or heading node."
+  (save-restriction
+    (when (org-at-heading-p) (org-narrow-to-subtree))
+    (let ((node-start (point)))
+      (org-element-map (org-element-parse-buffer) 'link
+        (lambda (link)
+          (when (and (equal (org-element-property :type link) "id")
+                     (save-excursion
+                       (goto-char (org-element-property :begin link))
+                       (org-wiki--goto-owner)
+                       (= (point) node-start)))
+            (org-element-property :path link)))))))
+
 ;;;; --- Discovery tools --------------------------------------------
 
 (defvar org-wiki--semantic-require-failed nil
@@ -468,7 +489,9 @@ though a later in-session load is still picked up via `fboundp'."
 Honor the Emacs backend settings and record qmd errors for diagnostics."
   (when (and (not (string-empty-p query))
              (memq org-wiki-search-backend '(auto qmd)))
-    (if (not org-wiki-qmd-enabled)
+    (if (not (or org-wiki-qmd-enabled
+                 (and (eq org-wiki-search-backend 'auto)
+                      (bound-and-true-p org-wiki-qmd-autosync-mode))))
         (progn (setq org-wiki-qmd-last-error "Search disabled") nil)
       (condition-case err
           (progn (require 'org-wiki-qmd)

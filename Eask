@@ -9,10 +9,10 @@
 
 (package-file "org-wiki.el")
 
-(files "org-wiki.el" "org-wiki-health.el" "org-wiki-mcp.el"
-       "org-wiki-commands.el" "org-wiki-gptel.el" "org-wiki-qmd.el" "org-wiki-memory.el" "org-wiki-digest.el")
+(files "org-wiki.el" "org-wiki-health.el" "org-wiki-index.el" "org-wiki-mcp.el"
+       "org-wiki-commands.el" "org-wiki-acp.el" "org-wiki-qmd.el" "org-wiki-memory.el" "org-wiki-digest.el")
 
-(script "test" "eask test ert org-wiki-test.el org-wiki-commands-test.el org-wiki-gptel-test.el org-wiki-qmd-test.el org-wiki-memory-test.el org-wiki-digest-test.el")
+(script "test" "eask test ert org-wiki-test.el org-wiki-index-test.el org-wiki-commands-test.el org-wiki-acp-test.el org-wiki-qmd-test.el org-wiki-memory-test.el org-wiki-digest-test.el")
 
 (source "gnu")
 (source "melpa")
@@ -28,7 +28,4 @@
  (depends-on "ert")
  (depends-on "package-lint")
  (depends-on "relint")
- (depends-on "undercover")
- ;; Optional integration (org-wiki-gptel.el is a soft dependency on
- ;; gptel); development-only so the gptel tests run instead of skip.
- (depends-on "gptel"))
+ (depends-on "undercover"))

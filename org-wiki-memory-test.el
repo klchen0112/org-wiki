@@ -63,7 +63,37 @@
          (should-not (org-wiki--backlinks "source-id"))
          (should (equal id (plist-get (car (org-wiki--backlinks "topic-id")) :from-id)))
          (org-wiki-memory--call "forget" ctx (cons (cons 'expected_revision (plist-get updated :revision)) key))
-         (should-not (org-wiki--backlinks "topic-id")))))))
+         (should-not (org-wiki--backlinks "topic-id"))
+         ;; Soft-forgotten memory keeps its Org body, excludes itself from
+         ;; wiki/roam/auto-linking, and returns on removing the properties.
+         (let ((text (with-temp-buffer (insert-file-contents file) (buffer-string))))
+           (should (string-match-p ":MEMORY_FORGOTTEN:" text))
+           (should (string-match-p ":ROAM_EXCLUDE:[ \t]+t" text))
+           (should (string-match-p ":WIKI_KIND:" text))
+           (should (string-match-p "引用已修订" text)))
+         (should-not (seq-some (lambda (node) (equal id (plist-get node :id)))
+                               (org-wiki--search "唯一主题" 20)))
+         (should-error (org-wiki-read-node id) :type 'org-wiki-error)
+         (should-not (seq-some (lambda (issue) (equal id (plist-get issue :id)))
+                               (plist-get (org-wiki--health) :issues)))
+         (let ((new-mem (org-wiki-memory--call
+                         "remember" (cons '(request . "after-forget") ctx)
+                         '((title . "再引用") (summary . "修订")
+                           (body . "引用已修订") (category . "fact")))))
+           (should-not (seq-contains-p (plist-get new-mem :related_ids) id #'equal)))
+         (with-temp-file file
+           (insert-file-contents file)
+           (delay-mode-hooks (org-mode))
+           (goto-char (point-min))
+           (org-entry-delete nil "MEMORY_FORGOTTEN")
+           (org-entry-delete nil "ROAM_EXCLUDE"))
+         (when-let* ((buf (find-buffer-visiting file)))
+           (with-current-buffer buf (revert-buffer t t)))
+         (org-roam-db-update-file file)
+         (should (equal id (plist-get (org-wiki-memory--call "read" ctx key) :id)))
+         (should (seq-some (lambda (node) (equal id (plist-get node :id)))
+                           (org-wiki--search "唯一主题" 20)))
+         (should (equal id (plist-get (car (org-wiki--backlinks "topic-id")) :from-id))))))))
 
 (ert-deftest org-wiki-memory-roam-links-verify-stale-nodes-and-retry-index ()
   (org-wiki-memory-test--with-roam
@@ -440,6 +470,10 @@
                                     (cons 'expected_revision (plist-get personal :revision))))
        (should (equal (org-wiki-memory--call "search" ctx search)
                       (vector (org-wiki-memory--search-result local))))
+       (org-wiki-qmd-sync)
+       (should-not (file-exists-p
+                    (org-wiki-qmd--path
+                     (concat "nodes/" (secure-hash 'sha256 (plist-get personal :id)) ".md"))))
        (let ((org-wiki-qmd-test--fail "search"))
          (should (equal (org-wiki-memory--call "search" ctx literal)
                         (vector (org-wiki-memory--search-result local))))

@@ -49,7 +49,7 @@ embed 通过 `qmd embed -c COLLECTION` 维护向量；模型摘要变化或没�
 make test-qmd-integration
 ```
 
-检查覆盖隔离 setup、真实 JSON、参数边界、节点过滤、Emacs/MCP/gptel 一致性、ID 读取与跳转、新 Emacs 进程中的未完成状态检测，以及删除同步。
+检查覆盖隔离 setup、真实 JSON、参数边界、节点过滤、Emacs/MCP/ACP 一致性、ID 读取与跳转、新 Emacs 进程中的未完成状态检测，以及删除同步。
 
 准备三个本地 GGUF 模型后，设置以下环境变量并运行语义检查。将每个 `ABSOLUTE_*_PATH` 替换为对应模型的绝对路径：
 

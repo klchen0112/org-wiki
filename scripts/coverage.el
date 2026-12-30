@@ -21,7 +21,8 @@
 
 (require 'undercover)
 
-(undercover "org-wiki.el" "org-wiki-mcp.el" "org-wiki-qmd.el" "org-wiki-memory.el"
+(undercover "org-wiki.el" "org-wiki-index.el" "org-wiki-mcp.el"
+            "org-wiki-acp.el" "org-wiki-qmd.el" "org-wiki-memory.el"
             "org-wiki-digest.el"
             (:report-format 'lcov)
             (:report-file "coverage/lcov.info")

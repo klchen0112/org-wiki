@@ -29,6 +29,7 @@
 (require 'org)
 (require 'org-wiki)
 (require 'org-wiki-health)
+(require 'org-wiki-index)
 
 (declare-function consult--read "ext:consult")
 (declare-function consult--jump-preview "ext:consult")
@@ -231,6 +232,28 @@ properties are already stripped by `org-wiki-node-metadata'."
           (goto-char (point-min)))
         (special-mode)
         (display-buffer (current-buffer))))))
+
+;;;###autoload
+(defun org-wiki-index (&optional include-memory)
+  "Show the deterministic Luhmann-inspired wiki index in `*org-wiki-index*'.
+With prefix arg INCLUDE-MEMORY, include agent-memory kinds."
+  (interactive "P")
+  (let* ((show-memory (or (and include-memory t) org-wiki-index-include-memory))
+         (index (org-wiki--index :mode "auto" :include-memory show-memory))
+         (text (org-wiki-index--render index))
+         (buffer (get-buffer-create "*org-wiki-index*")))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert text)
+        (goto-char (point-min)))
+      (unless (derived-mode-p 'org-mode)
+        (org-mode))
+      (read-only-mode 1)
+      (local-set-key (kbd "g") (lambda () (interactive) (org-wiki-index show-memory)))
+      (local-set-key (kbd "q") #'quit-window))
+    (display-buffer buffer)
+    index))
 
 ;;;###autoload
 (defun org-wiki-health ()
@@ -438,6 +461,7 @@ see `org-wiki--embark-transform'."
     (define-key map "f" #'org-wiki-find)
     (define-key map "b" #'org-wiki-backlinks)
     (define-key map "m" #'org-wiki-show-metadata)
+    (define-key map "i" #'org-wiki-index)
     (define-key map "h" #'org-wiki-health)
     map)
   "Prefix keymap for org-wiki commands.

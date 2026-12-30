@@ -7,7 +7,7 @@
 针对 `org-wiki-digest.el` 与 `org-wiki-digest-test.el` 代码审查发现的 12 项缺陷，已完成最小化修复，确保大规模个人 Wiki 刷新、中断恢复、回写容错和反链一致性达到可用标准。
 
 - **未写回正向链接的实体保留出处**。仍优先把 `org-wiki-root` 内含义唯一的提及改写为 `[[id:实体ID][名称]]`，总览实体下不重复列来源。对于跳过回写的分组（同缩写异义的 `（待消歧）`、匹配到多个已有实体页的冲突项，或仅来自根目录外普通 Org-roam 笔记的提及），在总览对应实体标题下保留来源链接与原文引句（`- [[id:来源ID][标题]] “引句”`），避免生成既无来源又无反链的空标题。
-- **单文件回写隔离与无变化快路径去重**。`org-wiki-digest--link-file` 在入口处同时跳过未保存缓冲、只读缓冲和磁盘只读文件；遍历待写回文件时逐文件隔离异常，单个文件的锁或并发修改冲突不中断其余文件回写，并将瞬态失败标记为 `org-wiki-digest--pending` 下轮补齐。记录已完成回写的文件内容哈希，无变化快路径仅对磁盘哈希变动或上次跳过的少数文件尝试回写，避免每次保存普通笔记时同步重扫全部含实体的笔记。
+- **单文件回写隔离与无变化快路径去重**。`org-wiki-digest--link-file` 在入口处同时跳过未保存缓冲、只读缓冲和磁盘只读文件；遍历待写回文件时逐文件隔离异常，单个文件的锁或并发修改冲突不中断其余将瞬态失败标记为 `org-wiki-digest--pending` 下轮补齐。记录已完成回写的文件内容哈希，无变化快路径仅对磁盘哈希变动或上次跳过的少数文件尝试回写，避免每次保存普通笔记时同步重扫全部含实体的笔记。
 - **按批次隔离 ACP 会话**。每个批次启动独立的临时 `agent-shell` 会话（`agent-shell-new-temp-shell`），单批结束或出错后立即销毁该会话再进入下一批，避免多批次全量刷新时上下文按 $O(N^2)$ 累积导致超限或跨批引句污染。同时删除 `org-wiki-digest--run` 中已废弃的 `buffer`（`" *wiki digest*"`）字段及相关代码。
 - **归属一致、ID 转义与中断清理**。`org-wiki-digest--parse-file` 统一以 `(org-wiki--owned-body t)` 隔离嵌套带 `:ID:` 的子标题，与回写时的 `(org-entry-get start "ID" t)` 归属口径保持一致；移除 `org-link-make-string` 内多余的 4 处 `org-link-escape`，避免含 `[`、`]`、`\` 的自定义 Org ID 被双重转义；`org-wiki-digest-refresh` 同时捕获 `error` 与 `quit`，确保同步扫描期间按 `C-g` 时释放 `.wiki-digest-cache` 锁和任务状态。
 - **手写实体页回写后同步缓存与解析容错**。当来源笔记回写插入了指向已有手写 Entity 页的新链接并改变了 `inventory` 时，同步更新 `.wiki-digest-cache` 与 `wiki-digest.org` 标记头中的缓存指纹，使紧接的下一次无变化刷新保持 0 次模型调用。解析 `:ROAM_ALIASES:` 使用 `ignore-errors`；优先通过公开变量 `agent-shell-preferred-agent-config` 与 `agent-shell-agent-configs` 解析默认代理（必要时回退内部函数）；解析代理输出前剥离可选 Markdown 代码围栏，并把 `entities[].full` 的缺失或 `null` 视为 `""`。
@@ -45,7 +45,7 @@
 
 ## 通过 agent-shell 生成摘要
 
-将 `agent-shell` 列为包的运行时依赖，在 `org-wiki.el` 的 `Package-Requires`、Eask 和 Nix 的 `runtimeDeps` 中声明。Nix 固定 agent-shell 0.99.14、acp 0.20.3 和 shell-maker 0.98.5，提供按片段接收回复的接口。安装 Elisp 包后，还需要配置一个可用且已认证的 ACP agent。此次切换的范围是总览生成，交互式 `org-wiki-ask` 和 `org-wiki-chat` 继续使用 gptel。
+将 `agent-shell` 列为包的运行时依赖，在 `org-wiki.el` 的 `Package-Requires`、Eask 和 Nix 的 `runtimeDeps` 中声明。Nix 固定 agent-shell 0.99.14、acp 0.20.3 和 shell-maker 0.98.5，提供按片段接收回复的接口。安装 Elisp 包后，还需要配置一个可用且已认证的 ACP agent。项目已弃用 `gptel`，交互式 `org-wiki-ask` 和 `org-wiki-chat` 同样统一迁移到 `org-wiki-acp.el`（基于 `agent-shell`）。
 
 维护任务通过 `agent-shell-new-temp-shell` 在临时目录启动隐藏的专属会话，使用预先选定的 agent 配置，在会话就绪后按批次发送已保存的正文和 JSON 输出要求。通过 `agent-shell-subscribe-to` 接收该会话的 `agent-message-chunk`，在 `turn-complete` 报告正常结束时将拼接出的 JSON 交给现有证据校验函数。由 Elisp 写入总览。后台刷新须保持当前窗口与交互会话；定时任务遇到认证或需批准的工具请求时结束本轮，保留已有总览。每次刷新负责清理自己的订阅、超时定时器和专属会话。[上游说明与源码](https://github.com/xenodium/agent-shell)
 

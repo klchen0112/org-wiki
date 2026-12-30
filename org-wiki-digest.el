@@ -86,38 +86,40 @@ Nil uses the unconditionally preferred agent from agent-shell."
     (insert text)
     (delay-mode-hooks (org-mode))
     (goto-char (point-min))
-    (let* ((headings (org-element-map (org-element-parse-buffer 'headline) 'headline
-                       (lambda (h) (org-element-property :begin h))))
-           (file-id (unless (org-at-heading-p) (org-entry-get nil "ID")))
-           (alias-target (and file-id (not (org-wiki--file-node-p))
-                              (seq-find (lambda (pos) (org-entry-get pos "WIKI_KIND")) headings)))
-           (positions (if (or alias-target (org-at-heading-p)) headings
-                        (cons (point-min) headings)))
-           rows)
-      (dolist (pos positions)
-        (goto-char pos)
-        (let ((id (org-entry-get nil "ID")) (wiki (org-entry-get nil "WIKI_KIND")))
-          (when (and wiki (not id)) (error "Missing wiki ID in %s" file))
-          (when id
-            (let* ((title (if (org-at-heading-p) (org-get-heading t t t t)
-                            (org-wiki--file-title file)))
-                   (body (org-wiki--owned-body (not wiki)))
-                   (links (with-temp-buffer
-                            (insert body)
-                            (delay-mode-hooks (org-mode))
-                            (org-element-map (org-element-parse-buffer) 'link
-                              (lambda (link)
-                                (when (equal (org-element-property :type link) "id")
-                                  (org-element-property :path link)))))))
-              (setq body (org-wiki-digest--visible-text body))
-              (push (cons id (list :title title :wiki wiki :body body :file file :links links
-                                   :aliases (when (equal wiki "Entity")
-                                              (ignore-errors
-                                                (split-string-and-unquote
-                                                 (or (org-entry-get nil "ROAM_ALIASES") ""))))
-                                   :hash (secure-hash 'sha256 (concat title "\0" body))))
-                    rows)))))
-      (cons (when alias-target (cons file-id (org-entry-get alias-target "ID"))) rows))))
+    (if (and (not (org-at-heading-p)) (org-entry-get nil "MEMORY_FORGOTTEN"))
+        (cons nil nil)
+      (let* ((headings (org-element-map (org-element-parse-buffer 'headline) 'headline
+                         (lambda (h) (org-element-property :begin h))))
+             (file-id (unless (org-at-heading-p) (org-entry-get nil "ID")))
+             (alias-target (and file-id (not (org-wiki--file-node-p))
+                                (seq-find (lambda (pos) (org-entry-get pos "WIKI_KIND")) headings)))
+             (positions (if (or alias-target (org-at-heading-p)) headings
+                          (cons (point-min) headings)))
+             rows)
+        (dolist (pos positions)
+          (goto-char pos)
+          (let ((id (org-entry-get nil "ID")) (wiki (org-entry-get nil "WIKI_KIND")))
+            (when (and wiki (not id)) (error "Missing wiki ID in %s" file))
+            (when id
+              (let* ((title (if (org-at-heading-p) (org-get-heading t t t t)
+                              (org-wiki--file-title file)))
+                     (body (org-wiki--owned-body (not wiki)))
+                     (links (with-temp-buffer
+                              (insert body)
+                              (delay-mode-hooks (org-mode))
+                              (org-element-map (org-element-parse-buffer) 'link
+                                (lambda (link)
+                                  (when (equal (org-element-property :type link) "id")
+                                    (org-element-property :path link)))))))
+                (setq body (org-wiki-digest--visible-text body))
+                (push (cons id (list :title title :wiki wiki :body body :file file :links links
+                                     :aliases (when (equal wiki "Entity")
+                                                (ignore-errors
+                                                  (split-string-and-unquote
+                                                   (or (org-entry-get nil "ROAM_ALIASES") ""))))
+                                     :hash (secure-hash 'sha256 (concat title "\0" body))))
+                      rows)))))
+        (cons (when alias-target (cons file-id (org-entry-get alias-target "ID"))) rows)))))
 
 (defvar org-wiki-digest--parsed-files (make-hash-table :test #'equal)
   "Parsed disk snapshots from the last complete pass.")
@@ -125,13 +127,22 @@ Nil uses the unconditionally preferred agent from agent-shell."
 (defvar org-wiki-digest--linked-files (make-hash-table :test #'equal)
   "Disk hashes and mentions of source files confirmed to need no entity edits.")
 
+(defvar org-wiki-index-file)
+
+(defun org-wiki-digest--index-file ()
+  "Return the absolute path of the generated wiki index file."
+  (expand-file-name (or (bound-and-true-p org-wiki-index-file) "wiki-index.org")
+                    org-wiki-root))
+
 (defun org-wiki-digest--nodes (files output)
   "Read ID-bearing nodes from FILES, excluding OUTPUT and its aliases."
   (let ((nodes (make-hash-table :test #'equal))
         (aliases (make-hash-table :test #'equal))
-        (current (make-hash-table :test #'equal)))
+        (current (make-hash-table :test #'equal))
+        (output-true (file-truename output))
+        (index-true (file-truename (org-wiki-digest--index-file))))
     (dolist (file files)
-      (unless (equal file (file-truename output))
+      (unless (or (equal file output-true) (equal file index-true))
         (let* ((text (org-wiki-digest--disk file))
                (hash (secure-hash 'sha256 text))
                (stored (gethash file org-wiki-digest--parsed-files))
@@ -873,7 +884,8 @@ Return `edited', `unchanged', or `skipped'."
              (not (file-remote-p buffer-file-name))
              (or (file-in-directory-p buffer-file-name org-wiki-root)
                  (file-in-directory-p buffer-file-name org-roam-directory))
-             (not (file-equal-p buffer-file-name (expand-file-name "wiki-digest.org" org-wiki-root))))
+             (not (file-equal-p buffer-file-name (expand-file-name "wiki-digest.org" org-wiki-root)))
+             (not (file-equal-p buffer-file-name (org-wiki-digest--index-file))))
     (org-wiki-digest--schedule)))
 
 ;;;###autoload

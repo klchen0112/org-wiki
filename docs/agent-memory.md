@@ -48,6 +48,19 @@ DSH 可在目标 profile 配置通用 MCP 客户端。
         args: ["--server-id=memory-wiki"]
 ```
 
+Antigravity 可在全局 `~/.gemini/config/mcp_config.json` 中配置 stdio 服务（对所有会话生效，共用同一个工作区绑定）；如需仅对单个工作区生效，可将同名配置放入仓库的 `.agents/plugins/<插件名>/mcp_config.json` 并附带 `plugin.json`。
+
+```json
+{
+  "mcpServers": {
+    "org-wiki-memory": {
+      "command": "/absolute/path/to/emacs-mcp-stdio.sh",
+      "args": ["--server-id=memory-wiki"]
+    }
+  }
+}
+```
+
 从旧版本迁移时，将原来的无参数 `(org-wiki-memory-enable)` 改为上面的显式绑定，重启 Emacs。将客户端配置中的 `packages/client/stdio.js` 和项目路径替换为上游脚本和服务名，并移除 Pi 和 DSH 的 org-wiki 原生插件配置。绑定到原工作区后即可读回旧记录。
 
 ### ChatGPT 桌面本地会话
@@ -70,7 +83,7 @@ DSH 可在目标 profile 配置通用 MCP 客户端。
 
 一个文件保存一条记忆。新建时 Emacs 在文件头调用 `(org-id-get-create)` 生成 ID，默认使用 UUID，也遵循你的 `org-id-method` 和 `org-id-prefix`。可以把工具返回的 `id` 用于 Org 链接和后续读写。同一创建请求重试时只会保存一份文件。旧记忆继续使用原来的 `mem-…` ID。[文件 ID 与重试规则](agent-memory-design.md#由-org-生成记忆文件-id)
 
-新建时记录原始来源，更新时保留原始来源并记录最后编辑的服务来源（`mcp/<服务名>`）。内容哈希用作版本。更新冲突时先读取最新内容再决定如何修改。Emacs 拒绝覆盖未保存的编辑，使用文件锁和同目录原子替换。遗忘后文件中仅保留遗忘操作指纹和创建键，用于辨别重试。已有聊天记录、用户备份和 Git 历史有各自的保留周期。
+新建时记录原始来源，更新时保留原始来源并记录最后编辑的服务来源（`mcp/<服务名>`）。内容哈希用作版本。更新冲突时先读取最新内容再决定如何修改。Emacs 拒绝覆盖未保存的编辑，使用文件锁和同目录原子替换。遗忘后保留原 Org 文件和正文，仅在属性抽屉写入 `:MEMORY_FORGOTTEN:`（遗忘操作指纹）和 `:ROAM_EXCLUDE: t`，同时从记忆工具、普通 Wiki 检索/健康检查/Digest、Org-roam 反链和 qmd 同步中统一排除，并继续兼容读取历史 `Forgotten ...` 墓碑文件。软遗忘不物理擦除磁盘正文，人工删去这两个属性并保存即可恢复；已有聊天记录、用户备份和 Git 历史有各自的保留周期。
 
 Emacs 为记忆检索和普通 Wiki 搜索共用 `org-wiki-search-backend` 和 `org-wiki-qmd-enabled`。按 [qmd 配置步骤](../README.md#optional-qmd-search) 完成索引初始化和同步后，将后端设为 `auto` 或 `qmd` 并启用 qmd。新写入或编辑的记忆在下次同步后进入 qmd 索引。qmd 关闭、失败或没有可用结果时，Emacs 直接搜索已保存的 Org 文件，按标题、摘要和正文匹配度排序。
 

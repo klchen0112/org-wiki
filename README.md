@@ -18,8 +18,8 @@ The general wiki interface provides read-only search, reads, metadata, and backl
 
 - MCP clients, through `mcp-server-lib`
 - Emacs users, through minibuffer commands
-- gptel conversations, through direct gptel tools and an `org-wiki`
-  preset
+- ACP conversations, through `agent-shell` (`org-wiki-ask` and
+  `org-wiki-chat`)
 
 The full architecture, including planned ingest and mutation workflows,
 lives in [`../docs/org-llm-wiki.md`](../docs/org-llm-wiki.md). This
@@ -69,7 +69,7 @@ What is implemented here:
 - deterministic structural health diagnostics
 - MCP tool registration
 - interactive Emacs commands
-- gptel tools, preset, one-shot ask command, and persistent chat command
+- ACP one-shot ask command and persistent chat command with local MCP servers
 - tests, fuzzing, coverage gates, benchmarks, formatting, linting, and
   Nix/CI integration
 
@@ -146,9 +146,10 @@ The package is split into eight modules.
 | `org-wiki.el` | Data core: node predicates, candidate discovery, search, reads, metadata, backlinks, ID normalization, and structured errors. |
 | `org-wiki-memory.el` | Scoped durable memory and the dedicated agent MCP endpoint. |
 | `org-wiki-health.el` | Deterministic, read-only structural health diagnostics. |
+| `org-wiki-index.el` | Deterministic Luhmann-inspired index (entry points, hub ranking, keyword/alias register, 1-hop local overview, and optional `wiki-index.org`). |
 | `org-wiki-mcp.el` | Read-only MCP tool registration around the data core. |
 | `org-wiki-commands.el` | Interactive Emacs commands with optional consult previews and embark actions. |
-| `org-wiki-gptel.el` | Direct gptel tools, the `org-wiki` preset, `org-wiki-ask`, and `org-wiki-chat`. |
+| `org-wiki-acp.el` | ACP-backed `org-wiki-ask` (automatic retrieval) and `org-wiki-chat` (attached local MCP servers) via `agent-shell`. |
 | `org-wiki-qmd.el` | Optional qmd CLI adapter, node caches, index maintenance, and recovery. |
 | `org-wiki-digest.el` | Scheduled overview of saved notes, with source links and supporting excerpts. |
 
@@ -200,7 +201,7 @@ The default sync scope requires a working org-roam database as well as
 ```
 
 Run `M-x org-wiki-qmd-status` to check readiness, then use the existing
-Emacs command, MCP tool, or gptel tool. Keyword mode (`search`) needs no
+Emacs command, MCP tool, or ACP `org-wiki-ask`. Keyword mode (`search`) needs no
 models. Results point to original Org nodes and return canonical IDs.
 Summary extraction respects each node's heading level and excludes
 nested wiki nodes.
@@ -228,10 +229,21 @@ If the launcher exits while its children are still running, maintenance
 keeps the lock. Retry after those children finish; the lock can then be
 reclaimed without restarting Emacs.
 
-Sync is manual: stale hits are filtered, but new or externally edited
+Sync is manual by default: stale hits are filtered, but new or externally edited
 content may not be recalled until you sync again. Run sync after adding,
-moving, deleting, or changing wiki nodes. Node-level diagnostics report
-missing and duplicate IDs rather than editing them.
+moving, deleting, or changing wiki nodes. To sync automatically in the
+background after saves, memory mutations, and periodic checks (and
+optionally run `embed` in vector modes when local models are configured),
+enable `org-wiki-qmd-autosync-mode`:
+
+```elisp
+(org-wiki-qmd-autosync-mode 1)
+```
+
+With `org-wiki-search-backend` set to `auto`, searches automatically use
+`qmd` whenever the background index is ready and fall back to internal
+Emacs search while syncing or when unconfigured. Node-level diagnostics
+report missing and duplicate IDs rather than editing them.
 
 For `vsearch`, set `org-wiki-qmd-models` to a plist containing `:embed`
 and `:generate`, both absolute paths to predownloaded local GGUF models.
@@ -261,8 +273,8 @@ hash-maintenance properties such as `HASH_*`.
 file, using org-roam when available.
 
 Errors use the `org-wiki-error` condition with stable payloads such as
-`:unknown_id`, `:id_not_in_file`, and `:not_a_wiki_node`. The MCP and
-gptel layers convert these into JSON-shaped tool results.
+`:unknown_id`, `:id_not_in_file`, and `:not_a_wiki_node`. The MCP layer
+converts these into JSON-shaped tool results.
 
 ### Health
 
@@ -270,15 +282,16 @@ gptel layers convert these into JSON-shaped tool results.
 node: missing or duplicate IDs, invalid kinds, missing summaries, broken or
 non-canonical wiki ID links, source provenance, `SOURCE_IDS` citation parity,
 and type-aware orphan/source connectivity. It makes no LLM calls. Results
-include stable issue codes and are exposed through Emacs, MCP, and gptel.
+include stable issue codes and are exposed through Emacs and MCP.
 
 ### MCP Tools
 
-`org-wiki-mcp-enable` registers five read-only tools:
+`org-wiki-mcp-enable` registers six read-only tools:
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `wiki_search` | `query`, `k` | Matching node summaries. |
+| `wiki_index` | `mode`, `kind`, `focus_id`, `compact`, `include_memory`, `limit`, `offset` | Deterministic Luhmann-inspired entry index, keyword/alias register, disconnected islands, or 1-hop local overview. |
 | `wiki_read_node` | `id` | Full Org body plus canonical ID. |
 | `wiki_node_metadata` | `id` | Property drawer as JSON, hash properties omitted. |
 | `wiki_backlinks` | `id` | Nodes that link to the target node. |
@@ -305,6 +318,7 @@ operations:
 | `org-wiki-find` | Pick a wiki node by title and visit it. |
 | `org-wiki-backlinks` | Show nodes linking to the node at point or a chosen node. |
 | `org-wiki-show-metadata` | Display node metadata in a transient buffer. |
+| `org-wiki-index` | Display the deterministic Luhmann-inspired wiki index in `*org-wiki-index*`. |
 | `org-wiki-health` | Display deterministic structural health diagnostics. |
 
 The commands work with plain `completing-read`. If `consult` is loaded,
@@ -318,33 +332,38 @@ The package provides an unbound prefix keymap:
 (keymap-set global-map "C-c w" 'org-wiki-command-map)
 ```
 
-This gives `C-c w s`, `C-c w f`, `C-c w b`, `C-c w m`, and `C-c w h` for
-search, find, backlinks, metadata, and health.
+This gives `C-c w s`, `C-c w f`, `C-c w b`, `C-c w m`, `C-c w i`, and `C-c w h` for
+search, find, backlinks, metadata, index, and health.
 
-### gptel Integration
+To persist a zero-pollution `wiki-index.org` under `org-wiki-root` (omitting
+`:WIKI_KIND:` and `:ID:` so search, health checks, Org-roam backlinks, and
+digest graphs ignore it), run `M-x org-wiki-index-refresh` or enable
+`org-wiki-index-autosync-mode`.  See [docs/wiki-index-design.md](docs/wiki-index-design.md).
 
-`org-wiki-gptel.el` exposes the same five operations as direct gptel
-tools. This avoids an MCP hop when the LLM conversation is already
-inside Emacs.
+### ACP Integration
+
+`org-wiki-acp.el` uses `agent-shell` to replace the retired gptel
+integration.
 
 User-facing entry points:
 
-- `M-x org-wiki-ask` asks one question and streams an Org-formatted
-  answer into `*org-wiki-ask*`.
-- `M-x org-wiki-chat` opens a persistent gptel chat buffer with the
-  `org-wiki` preset applied.
-- `@org-wiki <question>` can be used in gptel prompt transforms once
-  the preset is registered.
-- `ob-gptel` blocks can use `:preset org-wiki`.
+- `M-x org-wiki-ask` automatically searches the wiki (using `qmd` when
+  ready, otherwise internal fallback), falls back to Stage 1 routing
+  against the compact entry index on zero search hits (when
+  `org-wiki-acp-index-routing` is enabled), reads matched node bodies
+  and backlinks within `org-wiki-acp-context-budget`, and streams an
+  Org-formatted answer from a restricted temporary ACP session into
+  `*org-wiki-ask*`.
+- `M-x org-wiki-chat` opens a persistent `agent-shell` ACP session with
+  the local `org-wiki` (and detected `org-wiki-memory`) MCP server
+  attached via `emacs-mcp-stdio.sh`.
 
-The preset does not set a backend or model; it inherits the active gptel
-backend. `org-wiki-ask` and `org-wiki-chat` still resolve and pin a
-concrete model buffer-locally so a nil global `gptel-model` is not sent
-to a provider.
+Configure `org-wiki-acp-agent-config-function` or leave it nil to use
+`agent-shell-preferred-agent-config`.
 
-The system prompt enforces the query discipline: search first, read
-every relied-upon node, cite claims with Org `[[id:...][title]]` links,
-and report coverage gaps instead of answering from general knowledge.
+The prompt enforces the query discipline: rely only on wiki nodes, cite
+claims with Org `[[id:...][title]]` links, and report coverage gaps
+instead of answering from general knowledge.
 
 ## Installation
 
@@ -380,13 +399,13 @@ To expose the read tools to MCP clients:
   (org-wiki-mcp-enable))
 ```
 
-To use the gptel integration:
+To use the ACP integration:
 
 ```elisp
-(use-package org-wiki-gptel
+(use-package org-wiki-acp
   :load-path "~/src/dot-emacs/lisp/org-wiki"
-  :after org-wiki
-  :commands (org-wiki-ask org-wiki-chat org-wiki-gptel-register))
+  :after (org-wiki agent-shell)
+  :commands (org-wiki-ask org-wiki-chat))
 ```
 
 Create `~/org/wiki/`, add Org nodes with `:ID:` and `:WIKI_KIND:`, and
@@ -452,9 +471,6 @@ answers to design questions from the architecture document:
   positional handlers.
 - Structured MCP tool errors must be caught before generic `error`
   clauses.
-- The gptel preset must store category-qualified tool objects so
-  duplicate `wiki_*` names from another category cannot shadow the
-  direct Org-wiki tools.
 
 ## Not Yet Implemented
 

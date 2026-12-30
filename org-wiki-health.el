@@ -25,20 +25,6 @@
 
 (declare-function org-roam-db-query "org-roam-db")
 
-(defun org-wiki--id-links-in-node ()
-  "Return id-link targets owned by the current file or heading node."
-  (save-restriction
-    (when (org-at-heading-p) (org-narrow-to-subtree))
-    (let ((node-start (point)))
-      (org-element-map (org-element-parse-buffer) 'link
-        (lambda (link)
-          (when (and (equal (org-element-property :type link) "id")
-                     (save-excursion
-                       (goto-char (org-element-property :begin link))
-                       (org-wiki--goto-owner)
-                       (= (point) node-start)))
-            (org-element-property :path link)))))))
-
 (defun org-wiki--health-node-at-point ()
   "Return the health-check data for the wiki node at point."
   (append (org-wiki--node-at-point-summary)

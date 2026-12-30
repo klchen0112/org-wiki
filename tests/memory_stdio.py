@@ -146,6 +146,12 @@ class MemoryStdioTest(unittest.TestCase):
             self.assertEqual(main.call("forget", **forget), main.call("forget", **forget))
             with self.assertRaisesRegex(ValueError, "unknown_id"):
                 worktree.call("read", **key)
+            forgotten_files = list(memory_dir.glob(f"*{saved['id']}.org"))
+            self.assertEqual(len(forgotten_files), 1)
+            forgotten_text = forgotten_files[0].read_text()
+            self.assertIn(":MEMORY_FORGOTTEN:", forgotten_text)
+            self.assertIn(":ROAM_EXCLUDE: t", forgotten_text)
+            self.assertIn("details", forgotten_text)
             personal = other.call("remember", **data, scope="personal")
             self.assertEqual(main.call("read", id=personal["id"])["scope"], "personal")
             with_null_key = main.call("remember", **data, request_key=None)

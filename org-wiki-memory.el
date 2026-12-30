@@ -25,6 +25,10 @@ Set to zero to disable automatic links on new and revised memories."
   :type 'natnum
   :group 'org-wiki)
 
+(defvar org-wiki-memory-after-mutate-hook nil
+  "Hook run after a memory file is created, updated, or forgotten.
+Each function is called with two arguments: FILE and OP.")
+
 (defconst org-wiki-memory--filename-prefix
   "[0-9]\\{8\\}T[0-9]\\{6\\}Z-[a-f0-9]\\{12\\}-"
   "Regexp for the UTC timestamp and request-salted hash before the Org ID.")
@@ -84,19 +88,21 @@ Set to zero to disable automatic links on new and revised memories."
                           (file-name-base file))
                          (member kind org-wiki-memory-kinds))
               (signal 'org-wiki-error '(:invalid_record)))
-            (append (list :kind kind)
-                    (when-let* ((path (org-entry-get nil "SCRIPT_PATH")))
-                      (list :script_path path :script_root (org-entry-get nil "SCRIPT_ROOT")))
-                    (list :id id :revision revision :scope (org-entry-get nil "MEMORY_SCOPE")
-                          :category (org-entry-get nil "CATEGORY")
-                          :source (org-entry-get nil "MEMORY_SOURCE")
-                          :updated (org-entry-get nil "UPDATED")
-                          :updated_by (org-entry-get nil "UPDATED_BY")
-                          :request (org-entry-get nil "LAST_REQUEST")
-                          :title (org-wiki--file-title file)
-                          :related_ids (vconcat (org-wiki--memory-relation-ids))
-                          :summary (org-wiki-memory--section "Summary")
-                          :body (org-wiki-memory--section "Body")))))
+            (if-let* ((forgotten (org-entry-get nil "MEMORY_FORGOTTEN")))
+                (list :forgotten forgotten)
+              (append (list :kind kind)
+                      (when-let* ((path (org-entry-get nil "SCRIPT_PATH")))
+                        (list :script_path path :script_root (org-entry-get nil "SCRIPT_ROOT")))
+                      (list :id id :revision revision :scope (org-entry-get nil "MEMORY_SCOPE")
+                            :category (org-entry-get nil "CATEGORY")
+                            :source (org-entry-get nil "MEMORY_SOURCE")
+                            :updated (org-entry-get nil "UPDATED")
+                            :updated_by (org-entry-get nil "UPDATED_BY")
+                            :request (org-entry-get nil "LAST_REQUEST")
+                            :title (org-wiki--file-title file)
+                            :related_ids (vconcat (org-wiki--memory-relation-ids))
+                            :summary (org-wiki-memory--section "Summary")
+                            :body (org-wiki-memory--section "Body"))))))
          (t (signal 'org-wiki-error '(:invalid_record))))))))
 
 (defun org-wiki-memory--section (name)
@@ -193,6 +199,7 @@ Set to zero to disable automatic links on new and revised memories."
             (when-let* ((pos (org-find-entry-with-id id)))
               (goto-char pos)
               (when (and (org-roam-db-node-p)
+                         (not (org-entry-get (point-min) "MEMORY_FORGOTTEN"))
                          (or (member (file-name-directory path) visible)
                              (not (org-entry-get (point-min) "MEMORY_SCOPE"))))
                 (let ((names (cons (org-wiki-memory--indexed-title)
@@ -490,6 +497,20 @@ creation.  Resolve script references relative to WORKSPACE."
                   ((re-search-forward "^:MEMORY_CREATE_KEY:[ \t]+\\([a-f0-9]\\{64\\}\\)[ \t]*$" end t)))
         (match-string 1))))))
 
+(defun org-wiki-memory--forget-text (file source request key)
+  "Return Org text for FILE marked forgotten with SOURCE, REQUEST and KEY."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (delay-mode-hooks (org-mode))
+    (goto-char (point-min))
+    (org-entry-put nil "MEMORY_CREATE_KEY" key)
+    (org-entry-put nil "MEMORY_FORGOTTEN" request)
+    (org-entry-put nil "ROAM_EXCLUDE" "t")
+    (org-entry-put nil "UPDATED_BY" source)
+    (org-entry-put nil "LAST_REQUEST" request)
+    (org-entry-put nil "UPDATED" (format-time-string "%FT%TZ" nil t))
+    (buffer-string)))
+
 (defun org-wiki-memory--mutate (file id scope op args source request workspace &optional draft)
   "Apply OP with ARGS to FILE in SCOPE, from SOURCE, REQUEST and WORKSPACE.
 ID is the requested Org ID, or nil when replaying a creation by key.
@@ -520,7 +541,7 @@ DRAFT contains the complete Org text for a new record."
                                (and (string-match "\\`mem-\\([a-f0-9]\\{64\\}\\)\\'" id)
                                     (match-string 1 id))
                                (signal 'org-wiki-error '(:invalid_record)))))
-                  (if (equal op "forget") (concat "Forgotten " request " " key "\n")
+                  (if (equal op "forget") (org-wiki-memory--forget-text file source request key)
                     (nth 2 (org-wiki-memory--draft file scope args source request key old workspace))))))))
          (when text
            (org-wiki-memory--write file text (and draft t))
@@ -528,12 +549,13 @@ DRAFT contains the complete Org text for a new record."
              (with-current-buffer buffer
                (let ((enable-local-variables nil) (enable-local-eval nil))
                  (revert-buffer t t))))
-           (unless (equal op "forget") (setq old (org-wiki-memory--record file)))))
-       (unless (equal op "forget")
-         (org-id-add-location (plist-get old :id) file))
-       ;; Atomic replacement bypasses the normal after-save indexing hook.
-       (org-wiki-memory--index-file file)
-       (if (equal op "forget") (list :id id :forgotten t) old)))))
+           (unless (equal op "forget") (setq old (org-wiki-memory--record file))))
+         (unless (equal op "forget")
+           (org-id-add-location (plist-get old :id) file))
+         ;; Atomic replacement bypasses the normal after-save indexing hook.
+         (org-wiki-memory--index-file file)
+         (when text (run-hook-with-args 'org-wiki-memory-after-mutate-hook file op))
+         (if (equal op "forget") (list :id id :forgotten t) old))))))
 
 (defun org-wiki-memory--find-file (dir id)
   "Find the filename for ID in DIR, including the legacy bare ID format."

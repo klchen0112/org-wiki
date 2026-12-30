@@ -1177,7 +1177,7 @@ Uses a unique server-id to avoid colliding with any existing tools."
           (should org-wiki-mcp--registered)
           (let ((tools-table (gethash org-wiki-mcp-server-id
                                       mcp-server-lib--tools)))
-            (should (= 5 (hash-table-count tools-table))))
+            (should (= 6 (hash-table-count tools-table))))
           (org-wiki-mcp-disable)
           (should-not org-wiki-mcp--registered)
           (let ((tools-table (gethash org-wiki-mcp-server-id
